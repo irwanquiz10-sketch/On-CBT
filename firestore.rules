@@ -1,0 +1,354 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerified() && request.auth.uid == uid;
+    }
+
+    function isBootstrappedAdminEmail() {
+      return isVerified() && request.auth.token.email == 'irwanquiz10@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdminEmail() ||
+        (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'className', 'nis', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 160
+        && data.role is string && (data.role == 'student' || (data.role == 'admin' && isAdmin()))
+        && (!('className' in data) || (data.className is string && data.className.size() <= 80))
+        && (!('nis' in data) || (data.nis is string && data.nis.size() <= 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'nisn', 'phone', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.email is string && data.email.size() <= 160
+        && (!('nisn' in data) || (data.nisn is string && data.nisn.size() <= 40))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminMarker(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWorkspace(data, workspaceId) {
+      return data.keys().hasAll([
+          'workspaceId', 'ownerUid', 'schoolName', 'academicYear',
+          'kkm', 'maxViolations', 'showScoreToStudent', 'showKeyToStudent',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'workspaceId', 'ownerUid', 'schoolName', 'academicYear',
+          'kkm', 'maxViolations', 'showScoreToStudent', 'showKeyToStudent',
+          'createdAt', 'updatedAt'
+        ])
+        && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
+        && data.ownerUid is string && isValidId(data.ownerUid)
+        && data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200
+        && data.academicYear is string && data.academicYear.size() >= 1 && data.academicYear.size() <= 40
+        && data.kkm is number && data.kkm >= 0 && data.kkm <= 100
+        && data.maxViolations is number && data.maxViolations >= 1 && data.maxViolations <= 20
+        && data.showScoreToStudent is bool
+        && data.showKeyToStudent is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExamPackage(data, workspaceId, packageId) {
+      return data.keys().hasAll(['id', 'workspaceId', 'ownerUid', 'title', 'category', 'duration', 'launched', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'workspaceId', 'ownerUid', 'title', 'category', 'duration', 'description', 'launched', 'startTime', 'endTime', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == packageId && isValidId(data.id)
+        && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
+        && data.ownerUid is string && isValidId(data.ownerUid)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
+        && data.duration is number && data.duration >= 1 && data.duration <= 600
+        && (!('description' in data) || (data.description is string && data.description.size() <= 2000))
+        && data.launched is bool
+        && (!('startTime' in data) || (data.startTime is string && data.startTime.size() <= 16))
+        && (!('endTime' in data) || (data.endTime is string && data.endTime.size() <= 16))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQuestionItem(data, workspaceId, questionId) {
+      return data.keys().hasAll(['id', 'workspaceId', 'packageId', 'ownerUid', 'type', 'prompt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'workspaceId', 'packageId', 'ownerUid', 'type', 'stimulus', 'prompt', 'explanation', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == questionId && isValidId(data.id)
+        && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
+        && data.packageId is string && isValidId(data.packageId)
+        && data.ownerUid is string && isValidId(data.ownerUid)
+        && data.type is string && data.type in ['PG_SINGLE', 'PG_COMPLEX', 'TRUE_FALSE', 'MATCHING', 'ANALYTICAL']
+        && (!('stimulus' in data) || (data.stimulus is string && data.stimulus.size() <= 8000))
+        && data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 4000
+        && (!('explanation' in data) || (data.explanation is string && data.explanation.size() <= 4000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKeyPointsList(listVal) {
+      return listVal is list
+        && listVal.size() <= 30
+        && (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= 500));
+    }
+
+    function isValidDocAnalysis(data, analysisId) {
+      return data.keys().hasAll(['id', 'ownerUid', 'fileName', 'mimeType', 'summary', 'keyPoints', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'fileName', 'mimeType', 'summary', 'keyPoints', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == analysisId && isValidId(data.id)
+        && data.ownerUid is string && isValidId(data.ownerUid)
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 260
+        && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 160
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 10000
+        && isValidKeyPointsList(data.keyPoints)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExamResult(data, resultId) {
+      return data.keys().hasAll(['id', 'studentUid', 'studentName', 'packageId', 'packageTitle', 'score', 'violations', 'status', 'submittedAt'])
+        && data.keys().hasOnly(['id', 'studentUid', 'studentName', 'packageId', 'packageTitle', 'score', 'violations', 'status', 'submittedAt'])
+        && data.id is string && data.id == resultId && isValidId(data.id)
+        && data.studentUid is string && isValidId(data.studentUid)
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 160
+        && data.packageId is string && isValidId(data.packageId)
+        && data.packageTitle is string && data.packageTitle.size() >= 1 && data.packageTitle.size() <= 300
+        && data.score is number && data.score >= 0 && data.score <= 100
+        && data.violations is number && data.violations >= 0 && data.violations <= 100
+        && data.status is string && data.status == 'completed'
+        && data.submittedAt is timestamp;
+    }
+
+    // 4. Collection Rules
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    match /admins/{userId} {
+      allow get: if isOwner(userId) || isBootstrappedAdminEmail();
+      allow list: if isBootstrappedAdminEmail();
+      allow create: if isBootstrappedAdminEmail()
+        && isValidId(userId)
+        && isValidAdminMarker(incoming(), userId)
+        && incoming().createdAt == request.time;
+      allow update, delete: if isBootstrappedAdminEmail() && isValidId(userId);
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isBootstrappedAdminEmail() || (isVerified() && resource.data.uid == request.auth.uid);
+      allow create: if (isOwner(userId) || isAdmin())
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if (isOwner(userId) || isAdmin())
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isAdmin() || (
+          incoming().role == existing().role
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'className', 'nis', 'updatedAt'])
+        ));
+      allow delete: if isAdmin() && isValidId(userId);
+
+      match /private/{docId} {
+        allow get: if (isOwner(userId) || isAdmin()) && isValidId(docId);
+        allow list: if isBootstrappedAdminEmail() || (isVerified() && resource.data.uid == request.auth.uid);
+        allow create: if (isOwner(userId) || isAdmin())
+          && isValidId(docId)
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if (isOwner(userId) || isAdmin())
+          && isValidId(docId)
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'nisn', 'phone', 'updatedAt']);
+        allow delete: if isAdmin() && isValidId(docId);
+      }
+    }
+
+    match /cbtWorkspaces/{workspaceId} {
+      allow get: if isVerified() && isValidId(workspaceId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdminEmail() || (isVerified() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerified()
+        && isValidId(workspaceId)
+        && isValidWorkspace(incoming(), workspaceId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(workspaceId)
+        && isValidWorkspace(incoming(), workspaceId)
+        && (isAdmin() || existing().ownerUid == request.auth.uid)
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'schoolName', 'academicYear', 'kkm', 'maxViolations',
+          'showScoreToStudent', 'showKeyToStudent', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(workspaceId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+
+      match /packages/{packageId} {
+        function parentWorkspace() {
+          return get(/databases/$(database)/documents/cbtWorkspaces/$(workspaceId)).data;
+        }
+        allow get: if isVerified()
+          && isValidId(workspaceId)
+          && isValidId(packageId)
+          && (isAdmin() || parentWorkspace().ownerUid == request.auth.uid || existing().launched == true);
+        allow list: if isBootstrappedAdminEmail()
+          || (isVerified() && (resource.data.ownerUid == request.auth.uid || resource.data.launched == true));
+        allow create: if isVerified()
+          && isValidId(workspaceId)
+          && isValidId(packageId)
+          && exists(/databases/$(database)/documents/cbtWorkspaces/$(workspaceId))
+          && (isAdmin() || parentWorkspace().ownerUid == request.auth.uid)
+          && incoming().ownerUid == request.auth.uid
+          && isValidExamPackage(incoming(), workspaceId, packageId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified()
+          && isValidId(workspaceId)
+          && isValidId(packageId)
+          && (isAdmin() || parentWorkspace().ownerUid == request.auth.uid)
+          && isValidExamPackage(incoming(), workspaceId, packageId)
+          && incoming().id == existing().id
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'category', 'duration', 'description', 'launched',
+            'startTime', 'endTime', 'updatedAt'
+          ]);
+        allow delete: if isVerified()
+          && isValidId(workspaceId)
+          && isValidId(packageId)
+          && (isAdmin() || parentWorkspace().ownerUid == request.auth.uid);
+      }
+
+      match /questions/{questionId} {
+        function parentWorkspaceQ() {
+          return get(/databases/$(database)/documents/cbtWorkspaces/$(workspaceId)).data;
+        }
+        allow get: if isVerified()
+          && isValidId(workspaceId)
+          && isValidId(questionId)
+          && (isAdmin() || parentWorkspaceQ().ownerUid == request.auth.uid);
+        allow list: if isBootstrappedAdminEmail()
+          || (isVerified() && resource.data.ownerUid == request.auth.uid);
+        allow create: if isVerified()
+          && isValidId(workspaceId)
+          && isValidId(questionId)
+          && exists(/databases/$(database)/documents/cbtWorkspaces/$(workspaceId))
+          && (isAdmin() || parentWorkspaceQ().ownerUid == request.auth.uid)
+          && incoming().ownerUid == request.auth.uid
+          && isValidQuestionItem(incoming(), workspaceId, questionId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified()
+          && isValidId(workspaceId)
+          && isValidId(questionId)
+          && (isAdmin() || parentWorkspaceQ().ownerUid == request.auth.uid)
+          && isValidQuestionItem(incoming(), workspaceId, questionId)
+          && incoming().id == existing().id
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'packageId', 'type', 'stimulus', 'prompt', 'explanation', 'updatedAt'
+          ]);
+        allow delete: if isVerified()
+          && isValidId(workspaceId)
+          && isValidId(questionId)
+          && (isAdmin() || parentWorkspaceQ().ownerUid == request.auth.uid);
+      }
+    }
+
+    match /docAnalyses/{analysisId} {
+      allow get: if isVerified() && isValidId(analysisId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdminEmail() || (isVerified() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerified()
+        && isValidId(analysisId)
+        && isValidDocAnalysis(incoming(), analysisId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(analysisId)
+        && isValidDocAnalysis(incoming(), analysisId)
+        && (isAdmin() || existing().ownerUid == request.auth.uid)
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['summary', 'keyPoints', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(analysisId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+    }
+
+    match /examResults/{resultId} {
+      allow get: if isVerified() && isValidId(resultId) && (isAdmin() || existing().studentUid == request.auth.uid);
+      allow list: if isBootstrappedAdminEmail() || (isVerified() && resource.data.studentUid == request.auth.uid);
+      allow create: if isVerified()
+        && isValidId(resultId)
+        && isValidExamResult(incoming(), resultId)
+        && incoming().studentUid == request.auth.uid
+        && incoming().submittedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(resultId)
+        && isValidExamResult(incoming(), resultId)
+        && incoming().id == existing().id
+        && incoming().studentUid == existing().studentUid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['score', 'violations']);
+      allow delete: if isAdmin() && isValidId(resultId);
+    }
+  }
+}

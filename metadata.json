@@ -1,0 +1,6 @@
+{
+  "name": "Remix CBT Adaptif AKM \u0026 HOTS",
+  "description": "Aplikasi web Computer Based Test (CBT) Adaptif berbasis single-file HTML5 dengan 5 tipe soal AKM/HOTS, akomodasi waktu otomatis, proctoring anti-nyontek, token fleksibel, dan panel kontrol Guru/Admin lengkap.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

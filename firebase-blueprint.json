@@ -1,0 +1,166 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Publicly minimal CBT participant or coordinator profile.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "role": { "type": "string", "enum": ["admin", "student"] },
+        "className": { "type": "string", "maxLength": 80 },
+        "nis": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII for a CBT user (email, phone, NISN).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "nisn": { "type": "string", "maxLength": 40 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Server/admin-managed marker granting CBT coordinator privileges.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "CbtWorkspace": {
+      "title": "CbtWorkspace",
+      "description": "Shared school CBT workspace configuration synchronized across devices.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "schoolName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "academicYear": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "kkm": { "type": "number" },
+        "maxViolations": { "type": "number" },
+        "showScoreToStudent": { "type": "boolean" },
+        "showKeyToStudent": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "ownerUid", "schoolName", "academicYear", "kkm", "maxViolations", "showScoreToStudent", "showKeyToStudent", "createdAt", "updatedAt"]
+    },
+    "ExamPackage": {
+      "title": "ExamPackage",
+      "description": "Adaptive CBT exam package synced inside a workspace.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "duration": { "type": "number" },
+        "description": { "type": "string", "maxLength": 2000 },
+        "launched": { "type": "boolean" },
+        "startTime": { "type": "string", "maxLength": 16 },
+        "endTime": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "ownerUid", "title", "category", "duration", "launched", "createdAt", "updatedAt"]
+    },
+    "QuestionItem": {
+      "title": "QuestionItem",
+      "description": "AKM/HOTS question synced within a workspace.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "packageId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["PG_SINGLE", "PG_COMPLEX", "TRUE_FALSE", "MATCHING", "ANALYTICAL"] },
+        "stimulus": { "type": "string", "maxLength": 8000 },
+        "prompt": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "explanation": { "type": "string", "maxLength": 4000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "packageId", "ownerUid", "type", "prompt", "createdAt", "updatedAt"]
+    },
+    "DocAnalysis": {
+      "title": "DocAnalysis",
+      "description": "Uploaded document summary, structured extraction, and Q&A record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 260 },
+        "mimeType": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 10000 },
+        "keyPoints": { "type": "array", "maxLength": 30 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "fileName", "mimeType", "summary", "keyPoints", "createdAt", "updatedAt"]
+    },
+    "ExamResultRecord": {
+      "title": "ExamResultRecord",
+      "description": "Student exam submission result record synced across devices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "packageId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "packageTitle": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "score": { "type": "number" },
+        "violations": { "type": "number" },
+        "status": { "type": "string", "enum": ["completed"] },
+        "submittedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "studentUid", "studentName", "packageId", "packageTitle", "score", "violations", "status", "submittedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Core user profile document."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated PII subcollection for user email, phone, and NISN."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Admin role assignment registry."
+    },
+    "/cbtWorkspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/CbtWorkspace" },
+      "description": "Shared CBT workspace configuration."
+    },
+    "/cbtWorkspaces/{workspaceId}/packages/{packageId}": {
+      "schema": { "$ref": "#/entities/ExamPackage" },
+      "description": "Exam packages belonging to a workspace."
+    },
+    "/cbtWorkspaces/{workspaceId}/questions/{questionId}": {
+      "schema": { "$ref": "#/entities/QuestionItem" },
+      "description": "Questions belonging to a workspace."
+    },
+    "/docAnalyses/{analysisId}": {
+      "schema": { "$ref": "#/entities/DocAnalysis" },
+      "description": "Saved Gemini document analysis results."
+    },
+    "/examResults/{resultId}": {
+      "schema": { "$ref": "#/entities/ExamResultRecord" },
+      "description": "Completed exam results owned by students and readable by admins."
+    }
+  }
+}

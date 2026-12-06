@@ -7,7 +7,8 @@ import {
   createSeedQuestions,
   createSeedSettings,
   createSeedUsers,
-  type SeedSettings
+  type SeedSettings,
+  type UserRole
 } from './seed.ts';
 
 const dataDir = path.resolve(process.cwd(), 'data');
@@ -27,6 +28,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     role TEXT NOT NULL,
+    roles_json TEXT NOT NULL DEFAULT '[]',
     username TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL DEFAULT '',
     password_is_nisn INTEGER NOT NULL DEFAULT 1,
@@ -97,9 +99,103 @@ db.exec(`
   );
 `);
 
+// Safe migration for existing databases adding roles_json column
+try {
+  const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  if (!userCols.some((c) => c.name === 'roles_json')) {
+    db.exec("ALTER TABLE users ADD COLUMN roles_json TEXT NOT NULL DEFAULT '[]';");
+  }
+  db.exec(
+    "UPDATE users SET roles_json = json_array(role) WHERE roles_json IS NULL OR TRIM(roles_json) = '' OR TRIM(roles_json) = '[]';"
+  );
+} catch (err) {
+  console.error('Users roles_json migration warning:', err);
+}
+
+export type { UserRole };
+
+export const ROLE_PRIORITY: UserRole[] = ['admin', 'guru', 'proktor', 'pengawas', 'student'];
+
+export function normalizeUserRole(raw: unknown): UserRole {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'admin' || val === 'administrator' || val === 'koordinator' || val.includes('admin')) return 'admin';
+  if (val === 'guru' || val === 'teacher' || val === 'pembuat_soal' || val === 'pembuat soal' || val === 'guru mapel' || val.includes('guru')) return 'guru';
+  if (val === 'proktor' || val === 'proctor' || val === 'teknisi' || val.includes('proktor')) return 'proktor';
+  if (val === 'pengawas' || val === 'supervisor' || val === 'pengawas ruang' || val.includes('pengawas')) return 'pengawas';
+  return 'student';
+}
+
+export function normalizeUserRoles(rawRoles: unknown, fallbackRole?: unknown): UserRole[] {
+  let tokens: unknown[] = [];
+  if (Array.isArray(rawRoles)) {
+    tokens = rawRoles;
+  } else if (typeof rawRoles === 'string') {
+    const trimmed = rawRoles.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) tokens = parsed;
+      } catch {
+        tokens = trimmed.split(/[,+;|/]+/);
+      }
+    } else if (trimmed) {
+      tokens = trimmed.split(/[,+;|]+/);
+    }
+  }
+  const set = new Set<UserRole>();
+  tokens.forEach((t) => {
+    const s = String(t || '').trim();
+    if (!s) return;
+    set.add(normalizeUserRole(s));
+  });
+  if (set.size === 0 && fallbackRole !== undefined && fallbackRole !== null && String(fallbackRole).trim()) {
+    const fb = String(fallbackRole).trim();
+    if (fb.includes(',') || fb.includes('+') || fb.includes(';') || fb.includes('|')) {
+      fb.split(/[,+;|]+/).forEach((part) => {
+        if (part.trim()) set.add(normalizeUserRole(part));
+      });
+    } else {
+      set.add(normalizeUserRole(fb));
+    }
+  }
+  if (set.size === 0) set.add('student');
+  return ROLE_PRIORITY.filter((r) => set.has(r));
+}
+
+export function getUserRoles(userLike: any): UserRole[] {
+  if (!userLike || typeof userLike !== 'object') return ['student'];
+  if (Array.isArray(userLike.roles) && userLike.roles.length > 0) {
+    return normalizeUserRoles(userLike.roles, userLike.role);
+  }
+  if (typeof userLike.roles_json === 'string' && userLike.roles_json.trim() && userLike.roles_json.trim() !== '[]') {
+    return normalizeUserRoles(userLike.roles_json, userLike.role);
+  }
+  if (typeof userLike.roles === 'string' && userLike.roles.trim()) {
+    return normalizeUserRoles(userLike.roles, userLike.role);
+  }
+  return normalizeUserRoles([], userLike.role);
+}
+
+export function hasUserRole(userLike: any, targetRole: UserRole): boolean {
+  return getUserRoles(userLike).includes(targetRole);
+}
+
+export function isUserStaff(userLike: any): boolean {
+  return getUserRoles(userLike).some((r) => r !== 'student');
+}
+
+export function isStaffRole(roleOrUser: unknown): boolean {
+  if (roleOrUser && typeof roleOrUser === 'object') {
+    return isUserStaff(roleOrUser);
+  }
+  const norm = normalizeUserRole(roleOrUser);
+  return norm === 'admin' || norm === 'guru' || norm === 'proktor' || norm === 'pengawas';
+}
+
 export interface DbUserRow {
   id: string;
-  role: 'admin' | 'student';
+  role: UserRole;
+  roles_json: string;
   username: string;
   password_hash: string;
   password_is_nisn: number;
@@ -128,10 +224,12 @@ export interface DbUserRow {
 
 export interface ApiUser {
   id: string;
-  role: 'admin' | 'student';
+  role: UserRole;
+  roles: UserRole[];
   username: string;
   password: string;
   passwordIsNisn: boolean;
+  hasPassword: boolean;
   pin: string;
   name: string;
   nis: string;
@@ -188,15 +286,24 @@ export function rowToApiUser(row: DbUserRow): ApiUser {
   } catch {
     assigned = [];
   }
-  const isStudent = row.role === 'student';
-  const isNisn = Boolean(row.password_is_nisn);
+  const roles = getUserRoles(row);
+  const role = roles[0];
+  const hasStudent = roles.includes('student');
+  const hasStaff = roles.some((r) => r !== 'student');
+  const isPureStudent = hasStudent && !hasStaff;
+  const isNisn = Boolean(row.password_is_nisn) && !hasStaff;
+  const hasPassword = Boolean(row.password_hash) || (row.id === 'adm_1' && getEnvAdminPasscode().length > 0);
   return {
     id: row.id,
-    role: row.role,
+    role,
+    roles,
     username: row.username,
-    password: isStudent ? (isNisn && row.nisn ? row.nisn : '••••••') : '••••••',
+    password: isPureStudent
+      ? (isNisn && row.nisn ? row.nisn : (hasPassword ? '••••••' : ''))
+      : (hasPassword ? '••••••' : ''),
     passwordIsNisn: isNisn,
-    pin: isStudent ? (isNisn && row.nisn ? row.nisn : row.pin_display || '') : '',
+    hasPassword,
+    pin: isPureStudent ? (isNisn && row.nisn ? row.nisn : row.pin_display || '') : '',
     name: row.name,
     nis: row.nis,
     nisn: row.nisn,
@@ -226,7 +333,12 @@ export function getSettings(): SeedSettings {
   const def = createSeedSettings();
   if (!row) return def;
   try {
-    return { ...def, ...JSON.parse(row.value_json) };
+    const parsed = JSON.parse(row.value_json);
+    const merged = { ...def, ...parsed };
+    if (!Array.isArray(merged.subjects) || merged.subjects.length === 0) {
+      merged.subjects = [...(def.subjects || [])];
+    }
+    return merged;
   } catch {
     return def;
   }
@@ -234,6 +346,9 @@ export function getSettings(): SeedSettings {
 
 export function saveSettings(settings: Partial<SeedSettings>): SeedSettings {
   const merged = { ...getSettings(), ...settings };
+  if (!Array.isArray(merged.subjects) || merged.subjects.length === 0) {
+    merged.subjects = createSeedSettings().subjects;
+  }
   db.prepare(
     'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
   ).run('app', JSON.stringify(merged));
@@ -272,20 +387,23 @@ export function ensureSeeded(): void {
     const seedUsers = createSeedUsers();
     const insertUser = db.prepare(`
       INSERT INTO users (
-        id, role, username, password_hash, password_is_nisn, pin_display,
+        id, role, roles_json, username, password_hash, password_is_nisn, pin_display,
         name, nis, nisn, class_name, no_absen, tempat_lahir, tanggal_lahir,
         email, foto, alamat, no_hp, jenis_kelamin, status_siswa, wali_kelas,
         guru_bk, tahun_ajaran, category, extra_time_pct, assigned_packages_json, sort_order
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     seedUsers.forEach((u, idx) => {
-      const pwHash = u.role === 'student' && u.defaultPlainPassword
+      const roles = normalizeUserRoles(u.roles, u.role);
+      const primaryRole = roles[0];
+      const pwHash = primaryRole === 'student' && u.defaultPlainPassword
         ? hashPassword(u.defaultPlainPassword)
         : '';
-      const isNisn = u.role === 'student' ? 1 : 0;
+      const isNisn = primaryRole === 'student' ? 1 : 0;
       insertUser.run(
         u.id,
-        u.role,
+        primaryRole,
+        JSON.stringify(roles),
         u.username,
         pwHash,
         isNisn,
@@ -321,7 +439,7 @@ export function ensureSeeded(): void {
       WHERE id = ?
     `);
     rows.forEach((r) => {
-      if (r.role === 'student' && r.nis && r.nisn) {
+      if (!isUserStaff(r) && hasUserRole(r, 'student') && r.nis && r.nisn) {
         const lowerUser = String(r.username || '').toLowerCase();
         const isLegacyUsername =
           ['ahmad', 'nadia', 'bagas', 'citra'].includes(lowerUser) ||
@@ -393,11 +511,24 @@ export function revokeAuthToken(rawToken: string): void {
   db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(sha256Hex(rawToken));
 }
 
+const DEFAULT_PKG_SUBJECTS: Record<string, string> = {
+  pkg_akm: 'Literasi & Numerasi (AKM)',
+  pkg_saintek: 'IPA Terpadu',
+  pkg_soshum: 'IPS Terpadu',
+  pkg_remedial: 'Matematika'
+};
+
 export function getAllPackages(): any[] {
   const rows = db
     .prepare('SELECT data_json FROM packages ORDER BY sort_order ASC, rowid ASC')
     .all() as { data_json: string }[];
-  return rows.map((r) => JSON.parse(r.data_json));
+  return rows.map((r) => {
+    const pkg = JSON.parse(r.data_json);
+    if (!pkg.subject) {
+      pkg.subject = DEFAULT_PKG_SUBJECTS[pkg.id] || pkg.category || 'Umum';
+    }
+    return pkg;
+  });
 }
 
 export function getAllQuestions(): any[] {
@@ -440,27 +571,40 @@ export function getFullAdminState() {
   };
 }
 
-export function syncAdminFullState(payload: any, currentAdminId: string): void {
+export function syncAdminFullState(
+  payload: any,
+  callerOrAdminId: string | { id: string; role?: UserRole; roles?: UserRole[] }
+): void {
+  const callerId = typeof callerOrAdminId === 'string' ? callerOrAdminId : callerOrAdminId.id;
+  const callerRoles: UserRole[] =
+    typeof callerOrAdminId === 'string'
+      ? ['admin']
+      : getUserRoles(callerOrAdminId);
+  const isFullAdmin = callerRoles.includes('admin');
+  const canEditTeachingData = isFullAdmin || callerRoles.includes('guru');
+
   db.exec('BEGIN IMMEDIATE;');
   try {
-    if (payload.settings && typeof payload.settings === 'object') {
+    if (isFullAdmin && payload.settings && typeof payload.settings === 'object') {
       saveSettings(payload.settings);
     }
 
-    if (Array.isArray(payload.users)) {
+    if (canEditTeachingData && Array.isArray(payload.users)) {
       const existingRows = getAllUserRows();
       const existingById = new Map(existingRows.map((r) => [r.id, r]));
       const incomingIds = new Set<string>();
+      const delAuthForUser = db.prepare('DELETE FROM auth_sessions WHERE user_id = ?');
 
       const upsertUser = db.prepare(`
         INSERT INTO users (
-          id, role, username, password_hash, password_is_nisn, pin_display,
+          id, role, roles_json, username, password_hash, password_is_nisn, pin_display,
           name, nis, nisn, class_name, no_absen, tempat_lahir, tanggal_lahir,
           email, foto, alamat, no_hp, jenis_kelamin, status_siswa, wali_kelas,
           guru_bk, tahun_ajaran, category, extra_time_pct, assigned_packages_json, sort_order
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           role = excluded.role,
+          roles_json = excluded.roles_json,
           username = excluded.username,
           password_hash = excluded.password_hash,
           password_is_nisn = excluded.password_is_nisn,
@@ -487,15 +631,57 @@ export function syncAdminFullState(payload: any, currentAdminId: string): void {
           sort_order = excluded.sort_order
       `);
 
+      const defaultCategoryForRole = (r: UserRole): string => {
+        if (r === 'admin') return 'Admin';
+        if (r === 'guru') return 'Guru';
+        if (r === 'proktor') return 'Proktor';
+        if (r === 'pengawas') return 'Pengawas';
+        return 'Saintek';
+      };
+
       payload.users.forEach((u: any, idx: number) => {
         if (!u || !u.id) return;
-        incomingIds.add(String(u.id));
-        const prev = existingById.get(String(u.id));
-        const role = u.role === 'admin' ? 'admin' : 'student';
-        const nis = String(u.nis || '').trim();
-        const nisn = String(u.nisn || '').trim();
-        const desiredUser = String(u.username || (role === 'student' ? nis : '') || '').trim();
-        const username = resolveUniqueUsername(desiredUser || String(u.id), String(u.id));
+        const userId = String(u.id);
+        const prev = existingById.get(userId);
+        let roles = normalizeUserRoles(u.roles !== undefined ? u.roles : u.role, u.role);
+
+        // Non-admin teaching staff ('guru') may only add/update pure student rows, never staff accounts
+        if (!isFullAdmin) {
+          const prevIsStaff = prev && isUserStaff(prev);
+          const nextHasStaff = roles.some((r) => r !== 'student');
+          if (prevIsStaff || nextHasStaff) {
+            if (prev) incomingIds.add(userId);
+            return;
+          }
+          roles = ['student'];
+        }
+
+        // Primary admin must always retain 'admin'; current caller cannot remove own admin/staff access
+        if (userId === 'adm_1') {
+          if (!roles.includes('admin')) {
+            roles = normalizeUserRoles(['admin', ...roles]);
+          }
+        } else if (userId === callerId && prev) {
+          const prevRoles = getUserRoles(prev);
+          if (prevRoles.includes('admin') && !roles.includes('admin')) {
+            roles = normalizeUserRoles(['admin', ...roles]);
+          }
+          if (prevRoles.some((r) => r !== 'student') && !roles.some((r) => r !== 'student')) {
+            const firstPrevStaff = prevRoles.find((r) => r !== 'student')!;
+            roles = normalizeUserRoles([firstPrevStaff, ...roles]);
+          }
+        }
+
+        const primaryRole = roles[0];
+        const hasStudent = roles.includes('student');
+        const hasStaff = roles.some((r) => r !== 'student');
+        const isPureStudent = hasStudent && !hasStaff;
+
+        incomingIds.add(userId);
+        const nis = String(u.nis || (hasStudent ? '' : '-')).trim();
+        const nisn = String(u.nisn || (hasStudent ? '' : '-')).trim();
+        const desiredUser = String(u.username || (hasStudent ? nis : '') || '').trim();
+        const username = resolveUniqueUsername(desiredUser || userId, userId);
 
         const explicitPw =
           typeof u.newPassword === 'string' && u.newPassword.trim()
@@ -507,17 +693,17 @@ export function syncAdminFullState(payload: any, currentAdminId: string): void {
               : '';
 
         let pwHash = prev ? prev.password_hash : '';
-        let pwIsNisn = prev ? prev.password_is_nisn : role === 'student' ? 1 : 0;
+        let pwIsNisn = prev ? prev.password_is_nisn : isPureStudent ? 1 : 0;
         let pinDisp = prev ? prev.pin_display : String(u.pin || '').trim();
 
-        if (u.id === 'adm_1' && !u.newPassword) {
-          // Preserve adm_1 password hash during generic state sync
+        if (userId === 'adm_1' && !u.newPassword) {
           pwHash = prev ? prev.password_hash : '';
           pwIsNisn = 0;
+          pinDisp = '';
         } else if (explicitPw) {
           if (
             prev &&
-            role === 'student' &&
+            isPureStudent &&
             prev.password_is_nisn === 1 &&
             explicitPw === nisn &&
             prev.nisn === nisn
@@ -527,28 +713,48 @@ export function syncAdminFullState(payload: any, currentAdminId: string): void {
             pinDisp = nisn;
           } else {
             pwHash = hashPassword(explicitPw);
-            pwIsNisn = role === 'student' && nisn && explicitPw === nisn ? 1 : 0;
-            pinDisp = role === 'student' ? String(u.pin || explicitPw) : '';
+            pwIsNisn = isPureStudent && nisn && explicitPw === nisn ? 1 : 0;
+            pinDisp = isPureStudent ? String(u.pin || explicitPw) : '';
           }
-        } else if (!prev && role === 'student') {
+        } else if (!prev && isPureStudent) {
           const fallbackPw = nisn || String(u.pin || '').trim() || nis || '123456';
           pwHash = hashPassword(fallbackPw);
           pwIsNisn = nisn && fallbackPw === nisn ? 1 : 0;
           pinDisp = String(u.pin || fallbackPw);
-        } else if (prev && role === 'student' && prev.password_is_nisn === 1 && nisn && prev.nisn !== nisn) {
+        } else if (prev && isPureStudent && prev.password_is_nisn === 1 && nisn && prev.nisn !== nisn) {
           pwHash = hashPassword(nisn);
           pwIsNisn = 1;
           pinDisp = nisn;
+        } else if (hasStaff) {
+          pwIsNisn = 0;
+          pinDisp = '';
+        }
+
+        const nextStatus =
+          userId === 'adm_1' || userId === callerId
+            ? 'Aktif'
+            : String(u.statusSiswa || 'Aktif').trim() || 'Aktif';
+
+        if (prev && userId !== callerId) {
+          const prevRolesStr = JSON.stringify(getUserRoles(prev));
+          const nextRolesStr = JSON.stringify(roles);
+          const roleChanged = prevRolesStr !== nextRolesStr;
+          const deactivated = nextStatus.toLowerCase() !== 'aktif';
+          const passwordUpdated = Boolean(explicitPw) && pwHash !== prev.password_hash;
+          if (roleChanged || deactivated || passwordUpdated) {
+            delAuthForUser.run(userId);
+          }
         }
 
         upsertUser.run(
-          String(u.id),
-          role,
+          userId,
+          primaryRole,
+          JSON.stringify(roles),
           username,
           pwHash,
           pwIsNisn,
           pinDisp,
-          String(u.name || ''),
+          String(u.name || '').trim() || username,
           nis,
           nisn,
           String(u.className || ''),
@@ -560,28 +766,28 @@ export function syncAdminFullState(payload: any, currentAdminId: string): void {
           String(u.alamat || ''),
           String(u.noHp || ''),
           String(u.jenisKelamin || ''),
-          String(u.statusSiswa || 'Aktif'),
+          nextStatus,
           String(u.waliKelas || ''),
           String(u.guruBk || ''),
           String(u.tahunAjaran || ''),
-          String(u.category || (role === 'admin' ? 'Admin' : 'Saintek')),
-          Number(u.extraTimePct) || 0,
+          String(u.category || defaultCategoryForRole(primaryRole)),
+          hasStudent ? (Number(u.extraTimePct) || 0) : 0,
           JSON.stringify(Array.isArray(u.assignedPackages) ? u.assignedPackages : []),
           idx
         );
       });
 
       const delUser = db.prepare('DELETE FROM users WHERE id = ?');
-      const delAuth = db.prepare('DELETE FROM auth_sessions WHERE user_id = ?');
       existingRows.forEach((r) => {
-        if (!incomingIds.has(r.id) && r.id !== currentAdminId && r.id !== 'adm_1') {
+        if (!incomingIds.has(r.id) && r.id !== callerId && r.id !== 'adm_1') {
+          if (!isFullAdmin && isUserStaff(r)) return;
           delUser.run(r.id);
-          delAuth.run(r.id);
+          delAuthForUser.run(r.id);
         }
       });
     }
 
-    if (Array.isArray(payload.packages)) {
+    if (canEditTeachingData && Array.isArray(payload.packages)) {
       db.prepare('DELETE FROM packages').run();
       const insPkg = db.prepare('INSERT INTO packages (id, data_json, sort_order) VALUES (?, ?, ?)');
       payload.packages.forEach((p: any, idx: number) => {
@@ -589,7 +795,7 @@ export function syncAdminFullState(payload: any, currentAdminId: string): void {
       });
     }
 
-    if (Array.isArray(payload.questions)) {
+    if (canEditTeachingData && Array.isArray(payload.questions)) {
       db.prepare('DELETE FROM questions').run();
       const insQ = db.prepare(
         'INSERT INTO questions (id, package_id, data_json, sort_order) VALUES (?, ?, ?, ?)'
@@ -662,7 +868,7 @@ export function activateStudentsToNisNisn(studentIds?: string[]): {
   updatedCount: number;
   users: ApiUser[];
 } {
-  const rows = getAllUserRows().filter((r) => r.role === 'student');
+  const rows = getAllUserRows().filter((r) => !isUserStaff(r) && hasUserRole(r, 'student'));
   const targetSet =
     Array.isArray(studentIds) && studentIds.length > 0 ? new Set(studentIds) : null;
   let updatedCount = 0;
@@ -712,25 +918,28 @@ export function resetDatabaseToSeedPreservingAdmin(): void {
     const seedUsers = createSeedUsers();
     const insUser = db.prepare(`
       INSERT INTO users (
-        id, role, username, password_hash, password_is_nisn, pin_display,
+        id, role, roles_json, username, password_hash, password_is_nisn, pin_display,
         name, nis, nisn, class_name, no_absen, tempat_lahir, tanggal_lahir,
         email, foto, alamat, no_hp, jenis_kelamin, status_siswa, wali_kelas,
         guru_bk, tahun_ajaran, category, extra_time_pct, assigned_packages_json, sort_order
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     seedUsers.forEach((u, idx) => {
+      const roles = normalizeUserRoles(u.roles, u.role);
+      const primaryRole = roles[0];
       const pwHash =
         u.id === 'adm_1'
           ? preservedHash
-          : u.role === 'student' && u.defaultPlainPassword
+          : primaryRole === 'student' && u.defaultPlainPassword
             ? hashPassword(u.defaultPlainPassword)
             : '';
       insUser.run(
         u.id,
-        u.role,
+        primaryRole,
+        JSON.stringify(roles),
         u.username,
         pwHash,
-        u.role === 'student' ? 1 : 0,
+        primaryRole === 'student' ? 1 : 0,
         u.pin || '',
         u.name,
         u.nis,

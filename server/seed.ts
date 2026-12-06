@@ -13,11 +13,37 @@ export interface SeedSettings {
   siteTitle: string;
   siteIcon: string;
   faviconUrl: string;
+  showDemoQuickAccess?: boolean;
+  subjects?: string[];
 }
+
+export const DEFAULT_SUBJECTS: string[] = [
+  'Literasi & Numerasi (AKM)',
+  'Bahasa Indonesia',
+  'Matematika',
+  'Bahasa Inggris',
+  'IPA Terpadu',
+  'Fisika',
+  'Kimia',
+  'Biologi',
+  'IPS Terpadu',
+  'Ekonomi',
+  'Sosiologi',
+  'Geografi',
+  'Sejarah Indonesia',
+  'Pendidikan Pancasila (PKn)',
+  'Pendidikan Agama',
+  'Informatika',
+  'PJOK',
+  'Seni Budaya'
+];
+
+export type UserRole = 'admin' | 'guru' | 'proktor' | 'pengawas' | 'student';
 
 export interface SeedUser {
   id: string;
-  role: 'admin' | 'student';
+  role: UserRole;
+  roles?: UserRole[];
   username: string;
   defaultPlainPassword?: string;
   pin?: string;
@@ -57,7 +83,9 @@ export function createSeedSettings(): SeedSettings {
     globalToken: 'AKM26X',
     siteTitle: 'CBT Adaptif AKM & HOTS — Platform Asesmen Digital Sekolah',
     siteIcon: '',
-    faviconUrl: ''
+    faviconUrl: '',
+    showDemoQuickAccess: true,
+    subjects: [...DEFAULT_SUBJECTS]
   };
 }
 
@@ -187,6 +215,7 @@ export function createSeedPackages() {
     {
       id: 'pkg_akm',
       title: 'Asesmen Kompetensi Minimum (AKM) Literasi & Numerasi',
+      subject: 'Literasi & Numerasi (AKM)',
       category: 'Umum / AKM',
       duration: 40,
       description: 'Mengukur penalaran literasi membaca teks informasi/sastra dan numerasi terapan berbasis konteks kehidupan sehari-hari.',
@@ -199,6 +228,7 @@ export function createSeedPackages() {
     {
       id: 'pkg_saintek',
       title: 'Ujian Peminatan Saintek',
+      subject: 'IPA Terpadu',
       category: 'Saintek',
       duration: 45,
       description: 'Evaluasi penguasaan konsep HOTS Fisika, Biologi, Kimia, dan Matematika Peminatan IPA.',
@@ -211,6 +241,7 @@ export function createSeedPackages() {
     {
       id: 'pkg_soshum',
       title: 'Ujian Peminatan Soshum',
+      subject: 'IPS Terpadu',
       category: 'Soshum',
       duration: 45,
       description: 'Asesmen penalaran Ekonomi, Sosiologi, Geografi, dan Sejarah Indonesia berbasis studi kasus.',
@@ -223,6 +254,7 @@ export function createSeedPackages() {
     {
       id: 'pkg_remedial',
       title: 'Program Penguatan & Remedial Konsep Dasar',
+      subject: 'Matematika',
       category: 'Remedial',
       duration: 40,
       description: 'Paket penguatan esensial numerasi dasar, literasi paragraf, logika himpunan, dan manajemen finansial.',

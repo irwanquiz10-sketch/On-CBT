@@ -18,12 +18,18 @@ import {
   getFullAdminState,
   getSettings,
   getUserRowById,
+  getUserRoles,
   hashPassword,
+  hasUserRole,
   isAdminSetupRequired,
   isPackageKeyVisible,
   isQuestionVisibleToStudent,
   isScheduleOpen,
+  isStaffRole,
   isStudentTargetedByPackage,
+  isUserStaff,
+  normalizeUserRole,
+  normalizeUserRoles,
   resetDatabaseToSeedPreservingAdmin,
   resolveUniqueUsername,
   revokeAuthToken,
@@ -55,6 +61,23 @@ const PORT = Number(process.env.PORT) || 3000;
 app.set('trust proxy', true);
 app.use(express.json({ limit: '50mb' }));
 
+app.use('/api', (req, res, next) => {
+  const origin = String(req.headers.origin || '');
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
 function extractBearerToken(req: Request): string {
   const authHeader = String(req.headers.authorization || '');
   if (authHeader.toLowerCase().startsWith('bearer ')) {
@@ -77,8 +100,28 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
 
 function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
   requireAuth(req, res, () => {
-    if (!req.authUser || req.authUser.role !== 'admin') {
-      res.status(403).json({ error: 'FORBIDDEN', message: 'Akses ditolak. Khusus Guru / Admin CBT.' });
+    if (!req.authUser || !hasUserRole(req.authUser, 'admin')) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'Akses ditolak. Khusus Admin / Koordinator CBT.' });
+      return;
+    }
+    next();
+  });
+}
+
+function requireStaff(req: AuthedRequest, res: Response, next: NextFunction): void {
+  requireAuth(req, res, () => {
+    if (!req.authUser || !isUserStaff(req.authUser)) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'Akses ditolak. Khusus Staf / Guru / Proktor / Admin CBT.' });
+      return;
+    }
+    next();
+  });
+}
+
+function requireTeacherOrAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  requireAuth(req, res, () => {
+    if (!req.authUser || (!hasUserRole(req.authUser, 'admin') && !hasUserRole(req.authUser, 'guru'))) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'Akses ditolak. Khusus Guru atau Admin CBT.' });
       return;
     }
     next();
@@ -97,7 +140,7 @@ app.get('/api/public/bootstrap', (_req, res) => {
   const rows = getAllUserRows();
   const demoIds = new Set(['stu_1', 'stu_2', 'stu_3']);
   const demoStudents = rows
-    .filter((r) => r.role === 'student' && demoIds.has(r.id) && (r.status_siswa || 'Aktif').toLowerCase() === 'aktif')
+    .filter((r) => hasUserRole(r, 'student') && demoIds.has(r.id) && (r.status_siswa || 'Aktif').toLowerCase() === 'aktif')
     .map((r) => ({
       id: r.id,
       name: r.name,
@@ -117,7 +160,8 @@ app.get('/api/public/bootstrap', (_req, res) => {
       coordinatorName: settings.coordinatorName,
       siteTitle: settings.siteTitle,
       siteIcon: settings.siteIcon,
-      faviconUrl: settings.faviconUrl
+      faviconUrl: settings.faviconUrl,
+      showDemoQuickAccess: settings.showDemoQuickAccess !== false
     },
     adminSetupRequired: isAdminSetupRequired(),
     demoStudents
@@ -179,10 +223,11 @@ app.post('/api/auth/login', (req, res) => {
     const uname = String(u.username || '').toLowerCase();
     const nis = String(u.nis || '').toLowerCase();
     const nisn = String(u.nisn || '').toLowerCase();
+    const isStu = hasUserRole(u, 'student');
     return (
       uname === identifier ||
-      (u.role === 'student' && nis && nis !== '-' && nis === identifier) ||
-      (u.role === 'student' && nisn && nisn !== '-' && nisn === identifier)
+      (isStu && nis && nis !== '-' && nis === identifier) ||
+      (isStu && nisn && nisn !== '-' && nisn === identifier)
     );
   });
 
@@ -200,6 +245,7 @@ app.post('/api/auth/login', (req, res) => {
   let inactiveStudent = false;
 
   for (const u of candidates) {
+    const hasStaff = isUserStaff(u);
     if (u.id === 'adm_1') {
       if (envAdminPasscode.length > 0) {
         if (timingSafeEqualText(password, envAdminPasscode)) {
@@ -212,7 +258,12 @@ app.post('/api/auth/login', (req, res) => {
         matchedUser = u;
         break;
       }
-    } else if (u.role === 'admin') {
+    } else if (hasStaff) {
+      const statusLower = String(u.status_siswa || 'Aktif').trim().toLowerCase();
+      if (statusLower !== 'aktif') {
+        inactiveStudent = true;
+        continue;
+      }
       if (u.password_hash && verifyPassword(password, u.password_hash)) {
         matchedUser = u;
         break;
@@ -243,7 +294,7 @@ app.post('/api/auth/login', (req, res) => {
   if (inactiveStudent && !matchedUser) {
     res.status(403).json({
       error: 'ACCOUNT_INACTIVE',
-      message: 'Akun siswa belum aktif atau berstatus Nonaktif. Hubungi pengawas atau admin.'
+      message: 'Akun berstatus Nonaktif atau belum aktif. Hubungi admin CBT.'
     });
     return;
   }
@@ -267,7 +318,7 @@ app.post('/api/auth/demo-student', (req, res) => {
     return;
   }
   const stu = getUserRowById(studentId);
-  if (!stu || stu.role !== 'student') {
+  if (!stu || !hasUserRole(stu, 'student')) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'Akun demo siswa tidak ditemukan.' });
     return;
   }
@@ -294,7 +345,7 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
 // ============================================================================
 app.get('/api/student/portal', requireAuth, (req: AuthedRequest, res) => {
   const authRow = req.authUser!;
-  if (authRow.role !== 'student') {
+  if (!hasUserRole(authRow, 'student')) {
     res.status(403).json({ error: 'FORBIDDEN', message: 'Endpoint khusus peserta ujian.' });
     return;
   }
@@ -317,6 +368,7 @@ app.get('/api/student/portal', requireAuth, (req: AuthedRequest, res) => {
       return {
         id: pkg.id,
         title: pkg.title,
+        subject: pkg.subject || pkg.category || 'Umum',
         category: pkg.category,
         duration: pkg.duration,
         description: pkg.description,
@@ -355,7 +407,8 @@ app.get('/api/student/portal', requireAuth, (req: AuthedRequest, res) => {
       showKeyToStudent: settings.showKeyToStudent,
       siteTitle: settings.siteTitle,
       siteIcon: settings.siteIcon,
-      faviconUrl: settings.faviconUrl
+      faviconUrl: settings.faviconUrl,
+      subjects: settings.subjects || []
     },
     packages: targetedPackages,
     sessions: mySessions,
@@ -367,7 +420,7 @@ app.get('/api/student/portal', requireAuth, (req: AuthedRequest, res) => {
 
 app.post('/api/student/exam/start', requireAuth, (req: AuthedRequest, res) => {
   const authRow = req.authUser!;
-  if (authRow.role !== 'student') {
+  if (!hasUserRole(authRow, 'student')) {
     res.status(403).json({ error: 'FORBIDDEN', message: 'Hanya siswa yang dapat memulai ujian.' });
     return;
   }
@@ -436,6 +489,13 @@ app.post('/api/student/exam/start', requireAuth, (req: AuthedRequest, res) => {
     (s) => s.studentId === me.id && s.packageId === pkg.id
   );
   const sessId = existingSess ? existingSess.id : `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const nowIso = new Date().toISOString();
+  const qIdList = sanitizedQuestions.map((q) => q.id);
+  const existingAnswers = existingSess && existingSess.answers && typeof existingSess.answers === 'object' ? existingSess.answers : {};
+  const existingDoubtful = existingSess && existingSess.doubtful && typeof existingSess.doubtful === 'object' ? existingSess.doubtful : {};
+  const existingIdx = existingSess && typeof existingSess.currentIndex === 'number'
+    ? Math.max(0, Math.min(sanitizedQuestions.length - 1, Math.floor(existingSess.currentIndex)))
+    : 0;
   const sessionPayload = {
     id: sessId,
     studentId: me.id,
@@ -448,8 +508,14 @@ app.post('/api/student/exam/start', requireAuth, (req: AuthedRequest, res) => {
         ? existingSess.remainingSeconds
         : effectiveMinutes * 60,
     violations: existingSess ? Number(existingSess.violations) || 0 : 0,
+    violationEpoch: existingSess ? Number(existingSess.violationEpoch) || 0 : 0,
     violationLogs: existingSess && Array.isArray(existingSess.violationLogs) ? existingSess.violationLogs : [],
-    updatedAt: new Date().toISOString()
+    currentIndex: existingIdx,
+    questionIds: Array.isArray(existingSess?.questionIds) && existingSess.questionIds.length > 0 ? existingSess.questionIds : qIdList,
+    answers: existingAnswers,
+    doubtful: existingDoubtful,
+    lastSavedAt: existingSess?.lastSavedAt || nowIso,
+    updatedAt: nowIso
   };
 
   db.prepare(
@@ -467,7 +533,7 @@ app.post('/api/student/exam/start', requireAuth, (req: AuthedRequest, res) => {
 
 app.post('/api/student/exam/sync', requireAuth, (req: AuthedRequest, res) => {
   const authRow = req.authUser!;
-  if (authRow.role !== 'student') {
+  if (!hasUserRole(authRow, 'student')) {
     res.status(403).json({ error: 'FORBIDDEN', message: 'Akses ditolak.' });
     return;
   }
@@ -486,15 +552,54 @@ app.post('/api/student/exam/sync', requireAuth, (req: AuthedRequest, res) => {
 
   const settings = getSettings();
   const maxV = Number(settings.maxViolations) || 3;
-  const incomingViolations = Math.max(Number(existingSess.violations) || 0, Number(req.body?.violations) || 0);
-  const shouldLock = existingSess.status === 'Terkunci' || Boolean(req.body?.locked) || incomingViolations >= maxV;
 
   if (existingSess.status === 'Selesai') {
     res.json({ session: existingSess, broadcasts });
     return;
   }
 
+  const serverEpoch = Number(existingSess.violationEpoch) || 0;
+  const clientEpoch = Number(req.body?.violationEpoch) || 0;
+  const clientStaleEpoch = clientEpoch < serverEpoch;
+
+  const incomingViolations = clientStaleEpoch
+    ? Number(existingSess.violations) || 0
+    : Math.max(Number(existingSess.violations) || 0, Number(req.body?.violations) || 0);
+
+  const serverLogs = Array.isArray(existingSess.violationLogs) ? existingSess.violationLogs : [];
+  const reqLogs = Array.isArray(req.body?.violationLogs) ? req.body.violationLogs : [];
+  const nextViolationLogs = clientStaleEpoch
+    ? serverLogs
+    : (reqLogs.length >= serverLogs.length ? reqLogs : serverLogs);
+
+  const shouldLock =
+    existingSess.status === 'Terkunci' ||
+    (!clientStaleEpoch && (Boolean(req.body?.lockRequested) || incomingViolations >= maxV));
+
   const nextStatus = shouldLock ? 'Terkunci' : 'Sedang Ujian';
+  const nowIso = new Date().toISOString();
+  const nextTotal =
+    typeof req.body?.totalQuestions === 'number'
+      ? Math.max(0, Math.floor(req.body.totalQuestions))
+      : Number(existingSess.totalQuestions) || 0;
+  const nextIdxRaw =
+    typeof req.body?.currentIndex === 'number' && Number.isFinite(req.body.currentIndex)
+      ? Math.floor(req.body.currentIndex)
+      : Number(existingSess.currentIndex) || 0;
+  const nextIdx = nextTotal > 0 ? Math.max(0, Math.min(nextTotal - 1, nextIdxRaw)) : Math.max(0, nextIdxRaw);
+
+  const nextAnswers =
+    req.body?.answers && typeof req.body.answers === 'object' && !Array.isArray(req.body.answers)
+      ? req.body.answers
+      : existingSess.answers || {};
+  const nextDoubtful =
+    req.body?.doubtful && typeof req.body.doubtful === 'object' && !Array.isArray(req.body.doubtful)
+      ? req.body.doubtful
+      : existingSess.doubtful || {};
+  const nextQuestionIds = Array.isArray(req.body?.questionIds)
+    ? req.body.questionIds.map((id: unknown) => String(id))
+    : existingSess.questionIds || [];
+
   const updated = {
     ...existingSess,
     status: nextStatus,
@@ -502,19 +607,22 @@ app.post('/api/student/exam/sync', requireAuth, (req: AuthedRequest, res) => {
       typeof req.body?.answeredCount === 'number'
         ? req.body.answeredCount
         : existingSess.answeredCount,
-    totalQuestions:
-      typeof req.body?.totalQuestions === 'number'
-        ? req.body.totalQuestions
-        : existingSess.totalQuestions,
+    totalQuestions: nextTotal,
     remainingSeconds:
-      typeof req.body?.remainingSeconds === 'number'
-        ? Math.max(0, req.body.remainingSeconds)
-        : existingSess.remainingSeconds,
+      existingSess.status === 'Terkunci'
+        ? existingSess.remainingSeconds
+        : (typeof req.body?.remainingSeconds === 'number'
+            ? Math.max(0, req.body.remainingSeconds)
+            : existingSess.remainingSeconds),
     violations: incomingViolations,
-    violationLogs: Array.isArray(req.body?.violationLogs)
-      ? req.body.violationLogs
-      : existingSess.violationLogs || [],
-    updatedAt: new Date().toISOString()
+    violationEpoch: serverEpoch,
+    violationLogs: nextViolationLogs,
+    currentIndex: nextIdx,
+    questionIds: nextQuestionIds,
+    answers: nextAnswers,
+    doubtful: nextDoubtful,
+    lastSavedAt: nowIso,
+    updatedAt: nowIso
   };
 
   db.prepare('UPDATE sessions SET data_json = ?, updated_at = ? WHERE id = ?').run(
@@ -528,7 +636,7 @@ app.post('/api/student/exam/sync', requireAuth, (req: AuthedRequest, res) => {
 
 app.post('/api/student/exam/submit', requireAuth, (req: AuthedRequest, res) => {
   const authRow = req.authUser!;
-  if (authRow.role !== 'student') {
+  if (!hasUserRole(authRow, 'student')) {
     res.status(403).json({ error: 'FORBIDDEN', message: 'Akses ditolak.' });
     return;
   }
@@ -541,15 +649,35 @@ app.post('/api/student/exam/submit', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
+  const existingSess = getAllSessions().find(
+    (s) => s.studentId === me.id && s.packageId === pkg.id
+  );
+  const autoSubmitted = Boolean(req.body?.autoSubmitted);
+  const autoReason = String(req.body?.autoReason || '');
+
+  if (existingSess && existingSess.status === 'Terkunci' && !autoSubmitted) {
+    res.status(403).json({
+      error: 'SESSION_LOCKED',
+      message: 'Sesi ujian Anda sedang dikunci oleh Pengawas Ruang. Hubungi pengawas untuk membuka sesi.'
+    });
+    return;
+  }
+
   const settings = getSettings();
   const qs = getAllQuestions().filter(
     (q) => q.packageId === pkg.id && isQuestionVisibleToStudent(q, me)
   );
   const { score, breakdown } = computeExamResult(qs, answers);
-  const violations = Number(req.body?.violations) || 0;
-  const violationLogs = Array.isArray(req.body?.violationLogs) ? req.body.violationLogs : [];
-  const autoSubmitted = Boolean(req.body?.autoSubmitted);
-  const autoReason = String(req.body?.autoReason || '');
+
+  const serverEpoch = Number(existingSess?.violationEpoch) || 0;
+  const clientEpoch = Number(req.body?.violationEpoch) || 0;
+  const sameEpoch = clientEpoch >= serverEpoch;
+  const violations = sameEpoch
+    ? Math.max(Number(existingSess?.violations) || 0, Number(req.body?.violations) || 0)
+    : Number(existingSess?.violations) || 0;
+  const serverLogs = Array.isArray(existingSess?.violationLogs) ? existingSess!.violationLogs : [];
+  const reqLogs = Array.isArray(req.body?.violationLogs) ? req.body.violationLogs : [];
+  const violationLogs = sameEpoch && reqLogs.length >= serverLogs.length ? reqLogs : serverLogs;
   const submittedAt = new Date().toISOString();
 
   const existingResult = getAllResults().find(
@@ -564,6 +692,7 @@ app.post('/api/student/exam/submit', requireAuth, (req: AuthedRequest, res) => {
     studentId: me.id,
     packageId: pkg.id,
     packageTitle: pkg.title,
+    packageSubject: pkg.subject || pkg.category || '',
     answers,
     score,
     breakdown,
@@ -580,9 +709,6 @@ app.post('/api/student/exam/submit', requireAuth, (req: AuthedRequest, res) => {
      ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, submitted_at = excluded.submitted_at`
   ).run(resId, me.id, pkg.id, JSON.stringify(resultRecord), submittedAt);
 
-  const existingSess = getAllSessions().find(
-    (s) => s.studentId === me.id && s.packageId === pkg.id
-  );
   const sessId = existingSess
     ? existingSess.id
     : `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -591,11 +717,20 @@ app.post('/api/student/exam/submit', requireAuth, (req: AuthedRequest, res) => {
     studentId: me.id,
     packageId: pkg.id,
     status: 'Selesai',
-    answeredCount: breakdown.length,
+    answeredCount: breakdown.filter((b: any) => b.answered).length,
     totalQuestions: qs.length,
     remainingSeconds: Math.max(0, Number(req.body?.remainingSeconds) || 0),
     violations,
+    violationEpoch: serverEpoch,
     violationLogs,
+    currentIndex: existingSess ? Number(existingSess.currentIndex) || 0 : 0,
+    questionIds: qs.map((q) => q.id),
+    answers,
+    doubtful:
+      req.body?.doubtful && typeof req.body.doubtful === 'object'
+        ? req.body.doubtful
+        : existingSess?.doubtful || {},
+    lastSavedAt: submittedAt,
     updatedAt: submittedAt
   };
 
@@ -616,15 +751,18 @@ app.post('/api/student/exam/submit', requireAuth, (req: AuthedRequest, res) => {
 });
 
 // ============================================================================
-// ADMIN PROTECTED ROUTES
+// STAFF / ADMIN PROTECTED ROUTES
 // ============================================================================
-app.get('/api/admin/state', requireAdmin, (_req, res) => {
+app.get('/api/admin/state', requireStaff, (_req, res) => {
   res.json(getFullAdminState());
 });
 
-app.put('/api/admin/state', requireAdmin, (req: AuthedRequest, res) => {
+app.put('/api/admin/state', requireStaff, (req: AuthedRequest, res) => {
   try {
-    syncAdminFullState(req.body || {}, req.authUser!.id);
+    syncAdminFullState(req.body || {}, {
+      id: req.authUser!.id,
+      roles: getUserRoles(req.authUser!)
+    });
     res.json({ ok: true, state: getFullAdminState() });
   } catch (err: any) {
     console.error('Admin sync error:', err);
@@ -632,7 +770,102 @@ app.put('/api/admin/state', requireAdmin, (req: AuthedRequest, res) => {
   }
 });
 
-app.post('/api/admin/users/:id/password', requireAdmin, (req, res) => {
+app.post('/api/admin/sessions/toggle-lock', requireStaff, (req, res) => {
+  const studentId = String(req.body?.studentId || '').trim();
+  const packageId = String(req.body?.packageId || '').trim();
+  if (!studentId || !packageId) {
+    res.status(400).json({ error: 'INVALID_PARAMS', message: 'Parameter peserta dan paket wajib diisi.' });
+    return;
+  }
+  const existingSess = getAllSessions().find(
+    (s) => s.studentId === studentId && s.packageId === packageId
+  );
+  const nowIso = new Date().toISOString();
+  const nowTime = new Date().toLocaleTimeString('id-ID');
+
+  if (!existingSess) {
+    const stuRow = getUserRowById(studentId);
+    const pkg = getAllPackages().find((p) => p.id === packageId);
+    const stu = stuRow ? rowToApiUser(stuRow) : null;
+    const qs = stu
+      ? getAllQuestions().filter((q) => q.packageId === packageId && isQuestionVisibleToStudent(q, stu))
+      : getAllQuestions().filter((q) => q.packageId === packageId);
+    const effMin = Math.round(Number(pkg?.duration || 40) * (1 + (Number(stu?.extraTimePct) || 0) / 100));
+    const sessId = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const payload = {
+      id: sessId,
+      studentId,
+      packageId,
+      status: 'Terkunci',
+      answeredCount: 0,
+      totalQuestions: qs.length,
+      remainingSeconds: effMin * 60,
+      violations: 0,
+      violationEpoch: 0,
+      violationLogs: [{ time: nowTime, reason: 'Sesi dikunci langsung oleh Pengawas Ruang' }],
+      currentIndex: 0,
+      questionIds: qs.map((q) => q.id),
+      answers: {},
+      doubtful: {},
+      lastSavedAt: nowIso,
+      updatedAt: nowIso
+    };
+    db.prepare(
+      'INSERT INTO sessions (id, student_id, package_id, data_json, updated_at) VALUES (?, ?, ?, ?, ?)'
+    ).run(sessId, studentId, packageId, JSON.stringify(payload), nowIso);
+    res.json({ ok: true, session: payload });
+    return;
+  }
+
+  if (existingSess.status === 'Selesai') {
+    res.status(409).json({ error: 'ALREADY_FINISHED', message: 'Peserta sudah menyelesaikan ujian.' });
+    return;
+  }
+
+  const unlocking = existingSess.status === 'Terkunci';
+  const prevLogs = Array.isArray(existingSess.violationLogs) ? existingSess.violationLogs : [];
+  const nextEpoch = unlocking
+    ? (Number(existingSess.violationEpoch) || 0) + 1
+    : Number(existingSess.violationEpoch) || 0;
+
+  const updated = {
+    ...existingSess,
+    status: unlocking ? 'Sedang Ujian' : 'Terkunci',
+    violations: unlocking ? 0 : Number(existingSess.violations) || 0,
+    violationEpoch: nextEpoch,
+    violationLogs: [
+      ...prevLogs,
+      {
+        time: nowTime,
+        reason: unlocking
+          ? 'Kunci sesi dibuka oleh Pengawas Ruang (penghitung pelanggaran direset)'
+          : 'Sesi dikunci oleh Pengawas Ruang'
+      }
+    ],
+    updatedAt: nowIso
+  };
+
+  db.prepare('UPDATE sessions SET data_json = ?, updated_at = ? WHERE id = ?').run(
+    JSON.stringify(updated),
+    nowIso,
+    existingSess.id
+  );
+  res.json({ ok: true, session: updated });
+});
+
+app.post('/api/admin/sessions/reset', requireStaff, (req, res) => {
+  const studentId = String(req.body?.studentId || '').trim();
+  const packageId = String(req.body?.packageId || '').trim();
+  if (!studentId || !packageId) {
+    res.status(400).json({ error: 'INVALID_PARAMS', message: 'Parameter peserta dan paket wajib diisi.' });
+    return;
+  }
+  db.prepare('DELETE FROM sessions WHERE student_id = ? AND package_id = ?').run(studentId, packageId);
+  db.prepare('DELETE FROM results WHERE student_id = ? AND package_id = ?').run(studentId, packageId);
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/users/:id/password', requireAdmin, (req: AuthedRequest, res) => {
   const userId = String(req.params.id || '').trim();
   const newPw = String(req.body?.password || '').trim();
   if (!newPw) {
@@ -644,18 +877,23 @@ app.post('/api/admin/users/:id/password', requireAdmin, (req, res) => {
     res.status(404).json({ error: 'USER_NOT_FOUND', message: 'Akun tidak ditemukan.' });
     return;
   }
+  const isPureStudent = hasUserRole(user, 'student') && !isUserStaff(user);
   const pwHash = hashPassword(newPw);
-  const isNisn = user.role === 'student' && user.nisn && newPw === user.nisn ? 1 : 0;
-  const pinDisp = user.role === 'student' ? newPw : '';
+  const isNisn = isPureStudent && user.nisn && newPw === user.nisn ? 1 : 0;
+  const pinDisp = isPureStudent ? newPw : '';
   db.prepare(
     'UPDATE users SET password_hash = ?, password_is_nisn = ?, pin_display = ? WHERE id = ?'
   ).run(pwHash, isNisn, pinDisp, userId);
+
+  if (req.authUser && userId !== req.authUser.id) {
+    db.prepare('DELETE FROM auth_sessions WHERE user_id = ?').run(userId);
+  }
 
   const updated = getUserRowById(userId)!;
   res.json({ ok: true, user: rowToApiUser(updated) });
 });
 
-app.post('/api/admin/students/activate-nis-nisn', requireAdmin, (req, res) => {
+app.post('/api/admin/students/activate-nis-nisn', requireTeacherOrAdmin, (req, res) => {
   const studentIds = Array.isArray(req.body?.studentIds)
     ? req.body.studentIds.map((x: unknown) => String(x))
     : undefined;
@@ -687,15 +925,15 @@ app.post('/api/admin/import-local-backup', requireAdmin, (req, res) => {
       const existingRows = getAllUserRows();
       const byId = new Map(existingRows.map((r) => [r.id, r]));
       const byNis = new Map(
-        existingRows.filter((r) => r.role === 'student' && r.nis).map((r) => [r.nis, r])
+        existingRows.filter((r) => hasUserRole(r, 'student') && r.nis).map((r) => [r.nis, r])
       );
       const insUser = db.prepare(`
         INSERT INTO users (
-          id, role, username, password_hash, password_is_nisn, pin_display,
+          id, role, roles_json, username, password_hash, password_is_nisn, pin_display,
           name, nis, nisn, class_name, no_absen, tempat_lahir, tanggal_lahir,
           email, foto, alamat, no_hp, jenis_kelamin, status_siswa, wali_kelas,
           guru_bk, tahun_ajaran, category, extra_time_pct, assigned_packages_json, sort_order
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           username = excluded.username,
           password_hash = excluded.password_hash,
@@ -723,7 +961,7 @@ app.post('/api/admin/import-local-backup', requireAdmin, (req, res) => {
       `);
 
       local.users.forEach((u: any, idx: number) => {
-        if (!u || u.role !== 'student') return;
+        if (!u || !hasUserRole(u, 'student')) return;
         const nis = String(u.nis || '').trim();
         const nisn = String(u.nisn || '').trim() || nis;
         if (!nis && !u.name) return;
@@ -731,9 +969,11 @@ app.post('/api/admin/import-local-backup', requireAdmin, (req, res) => {
         const targetId = match ? match.id : String(u.id || `stu_${Date.now().toString(36)}_${idx}`);
         const username = resolveUniqueUsername(nis || targetId, targetId);
         const pwPlain = nisn || nis || '123456';
+        const roles = normalizeUserRoles(u.roles !== undefined ? u.roles : u.role, 'student');
         insUser.run(
           targetId,
-          'student',
+          roles[0],
+          JSON.stringify(roles),
           username,
           hashPassword(pwPlain),
           1,
@@ -848,7 +1088,7 @@ app.post('/api/ai/analyze-doc', requireAuth, async (req: AuthedRequest, res) => 
       dataBase64: String(req.body?.dataBase64 || ''),
       question: req.body?.question ? String(req.body.question) : undefined,
       extractQuestionCount:
-        req.authUser?.role === 'admin' ? Number(req.body?.extractQuestionCount || 0) : 0
+        isUserStaff(req.authUser) ? Number(req.body?.extractQuestionCount || 0) : 0
     });
     res.json({ ok: true, ...result });
   } catch (err) {
@@ -861,7 +1101,7 @@ app.post('/api/ai/analyze-doc', requireAuth, async (req: AuthedRequest, res) => 
 app.post('/api/ai/decide', requireAuth, async (req: AuthedRequest, res) => {
   try {
     const mode = req.body?.mode || 'question_audit';
-    if (mode === 'custom' && req.authUser?.role !== 'admin') {
+    if (mode === 'custom' && !isUserStaff(req.authUser)) {
       res.status(403).json({ error: 'FORBIDDEN', message: 'Mode evaluasi kustom khusus untuk Guru/Admin.' });
       return;
     }

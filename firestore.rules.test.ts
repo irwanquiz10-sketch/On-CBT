@@ -15,5 +15,5 @@ export const dirtyDozenCases = [
   { id: 9, name: 'Immutable createdAt mutation', path: 'cbtWorkspaces/school-main', expected: 'PERMISSION_DENIED' },
   { id: 10, name: 'Terminal examResult score tampering', path: 'examResults/res_1', expected: 'PERMISSION_DENIED' },
   { id: 11, name: 'Unbounded keyPoints array poisoning', path: 'docAnalyses/doc_array', expected: 'PERMISSION_DENIED' },
-  { id: 12, name: 'Orphaned package under missing workspace', path: 'cbtWorkspaces/nonexistent/packages/pkg1', expected: 'PERMISSION_DENIED' }
+  { id: 12, name: 'Orphaned package / unauthorized member read', path: 'cbtWorkspaces/nonexistent/members/stu_1', expected: 'PERMISSION_DENIED' }
 ];

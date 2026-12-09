@@ -4,8 +4,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   activateStudentsToNisNisn,
+  bumpStateVersion,
+  checkpointDatabase,
+  closeDatabaseGracefully,
   computeExamResult,
   createAuthSession,
+  createBroadcastRecord,
   db,
   ensureSeeded,
   getAllBroadcasts,
@@ -17,6 +21,7 @@ import {
   getEnvAdminPasscode,
   getFullAdminState,
   getSettings,
+  getStateVersion,
   getUserRowById,
   getUserRoles,
   hashPassword,
@@ -37,6 +42,7 @@ import {
   sanitizeQuestionForExam,
   syncAdminFullState,
   timingSafeEqualText,
+  updateGlobalTokenConfig,
   verifyAuthToken,
   verifyPassword,
   type DbUserRow
@@ -54,6 +60,7 @@ interface AuthedRequest extends Request {
 }
 
 ensureSeeded();
+checkpointDatabase('TRUNCATE');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -132,7 +139,22 @@ function requireTeacherOrAdmin(req: AuthedRequest, res: Response, next: NextFunc
 // PUBLIC & AUTH ROUTES
 // ============================================================================
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, status: 'healthy', timestamp: new Date().toISOString() });
+  try {
+    const row = db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number } | undefined;
+    res.json({
+      ok: true,
+      status: 'healthy',
+      database: { connected: true, engine: 'sqlite', usersCount: Number(row?.cnt) || 0 },
+      timestamp: new Date().toISOString()
+    });
+  } catch (err) {
+    res.status(503).json({
+      ok: false,
+      status: 'degraded',
+      database: { connected: false, engine: 'sqlite' },
+      message: err instanceof Error ? err.message : 'Database connection check failed'
+    });
+  }
 });
 
 app.get('/api/public/bootstrap', (_req, res) => {
@@ -201,6 +223,7 @@ app.post('/api/auth/claim-admin', (req, res) => {
     return;
   }
 
+  bumpStateVersion();
   const freshAdm = getUserRowById('adm_1')!;
   const token = createAuthSession(freshAdm.id, freshAdm.role);
   res.json({ token, user: rowToApiUser(freshAdm) });
@@ -349,6 +372,12 @@ app.get('/api/student/portal', requireAuth, (req: AuthedRequest, res) => {
     res.status(403).json({ error: 'FORBIDDEN', message: 'Endpoint khusus peserta ujian.' });
     return;
   }
+  const currentVersion = getStateVersion();
+  const sinceVersion = String(req.query?.sinceVersion || '').trim();
+  if (sinceVersion && sinceVersion === currentVersion && req.query?.force !== '1') {
+    res.json({ unchanged: true, version: currentVersion });
+    return;
+  }
   const me = rowToApiUser(authRow);
   const settings = getSettings();
   const allPackages = getAllPackages();
@@ -377,6 +406,10 @@ app.get('/api/student/portal', requireAuth, (req: AuthedRequest, res) => {
         endTime: pkg.endTime || '23:59',
         launched: pkg.launched !== false,
         showKey: pkg.showKey,
+        targetMode: pkg.targetMode || 'MANUAL',
+        targetClasses: Array.isArray(pkg.targetClasses) ? pkg.targetClasses : [],
+        targetStudentIds:
+          Array.isArray(pkg.targetStudentIds) && pkg.targetStudentIds.includes(me.id) ? [me.id] : [],
         questionCount: qs.length
       };
     });
@@ -393,6 +426,7 @@ app.get('/api/student/portal', requireAuth, (req: AuthedRequest, res) => {
   });
 
   res.json({
+    version: currentVersion,
     me,
     settings: {
       schoolName: settings.schoolName,
@@ -523,9 +557,53 @@ app.post('/api/student/exam/start', requireAuth, (req: AuthedRequest, res) => {
      VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`
   ).run(sessId, me.id, pkg.id, JSON.stringify(sessionPayload), sessionPayload.updatedAt);
+  bumpStateVersion();
 
   res.json({
     session: sessionPayload,
+    questions: sanitizedQuestions,
+    effectiveMinutes
+  });
+});
+
+app.get('/api/student/exam/resume/:packageId', requireAuth, (req: AuthedRequest, res) => {
+  const authRow = req.authUser!;
+  if (!hasUserRole(authRow, 'student')) {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'Hanya peserta ujian yang dapat melanjutkan sesi.' });
+    return;
+  }
+  const me = rowToApiUser(authRow);
+  const packageId = String(req.params.packageId || '').trim();
+  const pkg = getAllPackages().find((p) => p.id === packageId);
+  if (!pkg || pkg.launched === false || !isStudentTargetedByPackage(pkg, me)) {
+    res.status(404).json({ error: 'PACKAGE_NOT_FOUND', message: 'Paket ujian tidak tersedia.' });
+    return;
+  }
+  const existingResult = getAllResults().find(
+    (r) => r.studentId === me.id && r.packageId === pkg.id
+  );
+  if (existingResult) {
+    res.status(409).json({ error: 'ALREADY_SUBMITTED', message: 'Anda sudah mengumpulkan paket ujian ini.' });
+    return;
+  }
+  const existingSess = getAllSessions().find(
+    (s) => s.studentId === me.id && s.packageId === pkg.id
+  );
+  if (!existingSess || (existingSess.status !== 'Sedang Ujian' && existingSess.status !== 'Terkunci')) {
+    res.status(404).json({ error: 'SESSION_NOT_ACTIVE', message: 'Tidak ada sesi ujian aktif untuk dilanjutkan.' });
+    return;
+  }
+  const rawQuestions = getAllQuestions().filter(
+    (q) => q.packageId === pkg.id && isQuestionVisibleToStudent(q, me)
+  );
+  if (rawQuestions.length === 0) {
+    res.status(400).json({ error: 'EMPTY_PACKAGE', message: 'Paket ujian belum memiliki butir soal yang aktif.' });
+    return;
+  }
+  const sanitizedQuestions = rawQuestions.map(sanitizeQuestionForExam);
+  const effectiveMinutes = Math.round(Number(pkg.duration || 40) * (1 + (Number(me.extraTimePct) || 0) / 100));
+  res.json({
+    session: existingSess,
     questions: sanitizedQuestions,
     effectiveMinutes
   });
@@ -630,6 +708,7 @@ app.post('/api/student/exam/sync', requireAuth, (req: AuthedRequest, res) => {
     updated.updatedAt,
     existingSess.id
   );
+  bumpStateVersion();
 
   res.json({ session: updated, broadcasts });
 });
@@ -739,6 +818,7 @@ app.post('/api/student/exam/submit', requireAuth, (req: AuthedRequest, res) => {
      VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`
   ).run(sessId, me.id, pkg.id, JSON.stringify(sessPayload), submittedAt);
+  bumpStateVersion();
 
   const showKey = isPackageKeyVisible(pkg, settings);
   res.json({
@@ -753,7 +833,13 @@ app.post('/api/student/exam/submit', requireAuth, (req: AuthedRequest, res) => {
 // ============================================================================
 // STAFF / ADMIN PROTECTED ROUTES
 // ============================================================================
-app.get('/api/admin/state', requireStaff, (_req, res) => {
+app.get('/api/admin/state', requireStaff, (req, res) => {
+  const currentVersion = getStateVersion();
+  const sinceVersion = String(req.query?.sinceVersion || '').trim();
+  if (sinceVersion && sinceVersion === currentVersion && req.query?.force !== '1') {
+    res.json({ unchanged: true, version: currentVersion });
+    return;
+  }
   res.json(getFullAdminState());
 });
 
@@ -763,6 +849,7 @@ app.put('/api/admin/state', requireStaff, (req: AuthedRequest, res) => {
       id: req.authUser!.id,
       roles: getUserRoles(req.authUser!)
     });
+    checkpointDatabase('PASSIVE');
     res.json({ ok: true, state: getFullAdminState() });
   } catch (err: any) {
     console.error('Admin sync error:', err);
@@ -813,6 +900,7 @@ app.post('/api/admin/sessions/toggle-lock', requireStaff, (req, res) => {
     db.prepare(
       'INSERT INTO sessions (id, student_id, package_id, data_json, updated_at) VALUES (?, ?, ?, ?, ?)'
     ).run(sessId, studentId, packageId, JSON.stringify(payload), nowIso);
+    bumpStateVersion();
     res.json({ ok: true, session: payload });
     return;
   }
@@ -850,6 +938,7 @@ app.post('/api/admin/sessions/toggle-lock', requireStaff, (req, res) => {
     nowIso,
     existingSess.id
   );
+  bumpStateVersion();
   res.json({ ok: true, session: updated });
 });
 
@@ -862,7 +951,35 @@ app.post('/api/admin/sessions/reset', requireStaff, (req, res) => {
   }
   db.prepare('DELETE FROM sessions WHERE student_id = ? AND package_id = ?').run(studentId, packageId);
   db.prepare('DELETE FROM results WHERE student_id = ? AND package_id = ?').run(studentId, packageId);
+  bumpStateVersion();
   res.json({ ok: true });
+});
+
+app.post('/api/admin/broadcasts', requireStaff, (req, res) => {
+  const message = String(req.body?.message || '').trim();
+  const targetId = String(req.body?.targetId || 'ALL').trim() || 'ALL';
+  if (!message) {
+    res.status(400).json({ error: 'INVALID_BROADCAST', message: 'Isi pesan broadcast tidak boleh kosong.' });
+    return;
+  }
+  const broadcast = createBroadcastRecord({
+    id: req.body?.id ? String(req.body.id) : undefined,
+    targetId,
+    message,
+    createdAt: req.body?.createdAt ? String(req.body.createdAt) : undefined
+  });
+  res.json({ ok: true, broadcast, broadcasts: getAllBroadcasts(), version: getStateVersion() });
+});
+
+app.post('/api/admin/token', requireStaff, (req, res) => {
+  const globalToken = String(req.body?.globalToken || '').trim().toUpperCase();
+  const syncAllPackages = Boolean(req.body?.syncAllPackages);
+  if (!globalToken && !syncAllPackages) {
+    res.status(400).json({ error: 'INVALID_TOKEN', message: 'Token tidak boleh kosong.' });
+    return;
+  }
+  const updated = updateGlobalTokenConfig({ globalToken, syncAllPackages });
+  res.json({ ok: true, ...updated, version: getStateVersion() });
 });
 
 app.post('/api/admin/users/:id/password', requireAdmin, (req: AuthedRequest, res) => {
@@ -888,6 +1005,7 @@ app.post('/api/admin/users/:id/password', requireAdmin, (req: AuthedRequest, res
   if (req.authUser && userId !== req.authUser.id) {
     db.prepare('DELETE FROM auth_sessions WHERE user_id = ?').run(userId);
   }
+  bumpStateVersion();
 
   const updated = getUserRowById(userId)!;
   res.json({ ok: true, user: rowToApiUser(updated) });
@@ -918,7 +1036,7 @@ app.post('/api/admin/import-local-backup', requireAdmin, (req, res) => {
       const currentSettings = getSettings();
       db.prepare(
         'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
-      ).run('app', JSON.stringify({ ...currentSettings, ...local.settings }));
+      ).run('app', JSON.stringify({ ...local.settings, ...currentSettings }));
     }
 
     if (Array.isArray(local.users)) {
@@ -934,30 +1052,7 @@ app.post('/api/admin/import-local-backup', requireAdmin, (req, res) => {
           email, foto, alamat, no_hp, jenis_kelamin, status_siswa, wali_kelas,
           guru_bk, tahun_ajaran, category, extra_time_pct, assigned_packages_json, sort_order
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          username = excluded.username,
-          password_hash = excluded.password_hash,
-          password_is_nisn = excluded.password_is_nisn,
-          pin_display = excluded.pin_display,
-          name = excluded.name,
-          nis = excluded.nis,
-          nisn = excluded.nisn,
-          class_name = excluded.class_name,
-          no_absen = excluded.no_absen,
-          tempat_lahir = excluded.tempat_lahir,
-          tanggal_lahir = excluded.tanggal_lahir,
-          email = excluded.email,
-          foto = excluded.foto,
-          alamat = excluded.alamat,
-          no_hp = excluded.no_hp,
-          jenis_kelamin = excluded.jenis_kelamin,
-          status_siswa = excluded.status_siswa,
-          wali_kelas = excluded.wali_kelas,
-          guru_bk = excluded.guru_bk,
-          tahun_ajaran = excluded.tahun_ajaran,
-          category = excluded.category,
-          extra_time_pct = excluded.extra_time_pct,
-          assigned_packages_json = excluded.assigned_packages_json
+        ON CONFLICT(id) DO NOTHING
       `);
 
       local.users.forEach((u: any, idx: number) => {
@@ -966,7 +1061,8 @@ app.post('/api/admin/import-local-backup', requireAdmin, (req, res) => {
         const nisn = String(u.nisn || '').trim() || nis;
         if (!nis && !u.name) return;
         const match = byId.get(String(u.id)) || (nis ? byNis.get(nis) : undefined);
-        const targetId = match ? match.id : String(u.id || `stu_${Date.now().toString(36)}_${idx}`);
+        if (match) return;
+        const targetId = String(u.id || `stu_${Date.now().toString(36)}_${idx}`);
         const username = resolveUniqueUsername(nis || targetId, targetId);
         const pwPlain = nisn || nis || '123456';
         const roles = normalizeUserRoles(u.roles !== undefined ? u.roles : u.role, 'student');
@@ -990,7 +1086,7 @@ app.post('/api/admin/import-local-backup', requireAdmin, (req, res) => {
           String(u.alamat || ''),
           String(u.noHp || ''),
           String(u.jenisKelamin || ''),
-          'Aktif',
+          String(u.statusSiswa || 'Aktif'),
           String(u.waliKelas || ''),
           String(u.guruBk || ''),
           String(u.tahunAjaran || '2026/2027'),
@@ -1005,29 +1101,29 @@ app.post('/api/admin/import-local-backup', requireAdmin, (req, res) => {
 
     if (Array.isArray(local.packages)) {
       const insPkg = db.prepare(
-        'INSERT INTO packages (id, data_json, sort_order) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json'
+        'INSERT INTO packages (id, data_json, sort_order) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING'
       );
       local.packages.forEach((p: any, idx: number) => {
         if (!p || !p.id) return;
-        insPkg.run(String(p.id), JSON.stringify(p), idx);
-        mergedPackages += 1;
+        const info = insPkg.run(String(p.id), JSON.stringify(p), idx);
+        if (info.changes > 0) mergedPackages += 1;
       });
     }
 
     if (Array.isArray(local.questions)) {
       const insQ = db.prepare(
-        'INSERT INTO questions (id, package_id, data_json, sort_order) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET package_id = excluded.package_id, data_json = excluded.data_json'
+        'INSERT INTO questions (id, package_id, data_json, sort_order) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO NOTHING'
       );
       local.questions.forEach((q: any, idx: number) => {
         if (!q || !q.id) return;
-        insQ.run(String(q.id), String(q.packageId || ''), JSON.stringify(q), idx);
-        mergedQuestions += 1;
+        const info = insQ.run(String(q.id), String(q.packageId || ''), JSON.stringify(q), idx);
+        if (info.changes > 0) mergedQuestions += 1;
       });
     }
 
     if (Array.isArray(local.results)) {
       const insR = db.prepare(
-        'INSERT INTO results (id, student_id, package_id, data_json, submitted_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json'
+        'INSERT INTO results (id, student_id, package_id, data_json, submitted_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING'
       );
       local.results.forEach((r: any) => {
         if (!r || !r.id) return;
@@ -1043,7 +1139,7 @@ app.post('/api/admin/import-local-backup', requireAdmin, (req, res) => {
 
     if (Array.isArray(local.broadcasts)) {
       const insB = db.prepare(
-        'INSERT INTO broadcasts (id, data_json, created_at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json'
+        'INSERT INTO broadcasts (id, data_json, created_at) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING'
       );
       local.broadcasts.forEach((b: any) => {
         if (!b || !b.id) return;
@@ -1056,6 +1152,8 @@ app.post('/api/admin/import-local-backup', requireAdmin, (req, res) => {
     }
 
     db.exec('COMMIT;');
+    bumpStateVersion();
+    checkpointDatabase('TRUNCATE');
   } catch (err: any) {
     db.exec('ROLLBACK;');
     console.error('Migration error:', err);
@@ -1093,7 +1191,7 @@ app.post('/api/ai/analyze-doc', requireAuth, async (req: AuthedRequest, res) => 
     res.json({ ok: true, ...result });
   } catch (err) {
     const norm = normalizeUpstreamError(err);
-    console.error('AI analyze-doc error:', err);
+    if (norm.status >= 500) console.error('AI analyze-doc error:', err);
     res.status(norm.status).json({ error: norm.error, message: norm.message });
   }
 });
@@ -1121,7 +1219,7 @@ app.post('/api/ai/decide', requireAuth, async (req: AuthedRequest, res) => {
     res.json({ ok: true, ...result });
   } catch (err) {
     const norm = normalizeUpstreamError(err);
-    console.error('AI decide error:', err);
+    if (norm.status >= 500) console.error('AI decide error:', err);
     res.status(norm.status).json({ error: norm.error, message: norm.message });
   }
 });
@@ -1137,9 +1235,13 @@ app.post('/api/ai/semantic-match', requireAuth, async (req: AuthedRequest, res) 
     res.json({ ok: true, ...result });
   } catch (err) {
     const norm = normalizeUpstreamError(err);
-    console.error('AI semantic-match error:', err);
+    if (norm.status >= 500) console.error('AI semantic-match error:', err);
     res.status(norm.status).json({ error: norm.error, message: norm.message });
   }
+});
+
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'NOT_FOUND', message: 'Endpoint API tidak ditemukan.' });
 });
 
 // ============================================================================
@@ -1166,12 +1268,37 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`CBT Adaptif Fullstack Server running at http://0.0.0.0:${PORT}`);
   });
+
+  const walInterval = setInterval(() => {
+    checkpointDatabase('PASSIVE');
+  }, 60_000);
+  walInterval.unref();
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    clearInterval(walInterval);
+    console.log(`Received ${signal}, flushing SQLite WAL & closing server...`);
+    server.close(() => {
+      closeDatabaseGracefully();
+      process.exit(0);
+    });
+    setTimeout(() => {
+      closeDatabaseGracefully();
+      process.exit(0);
+    }, 3000).unref();
+  };
+
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
 }
 
 startServer().catch((err) => {
   console.error('Failed to start server:', err);
+  closeDatabaseGracefully();
   process.exit(1);
 });

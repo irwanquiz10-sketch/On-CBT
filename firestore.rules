@@ -33,12 +33,52 @@ service cloud.firestore {
     }
 
     function isBootstrappedAdminEmail() {
-      return isVerified() && request.auth.token.email == 'irwanquiz10@gmail.com';
+      return isVerified()
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'irwanquiz10@gmail.com';
     }
 
     function isAdmin() {
       return isBootstrappedAdminEmail() ||
         (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidStringList(listVal, maxItems, maxItemLen) {
+      return listVal is list
+        && listVal.size() <= maxItems
+        && (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= maxItemLen));
+    }
+
+    function isValidNumberList(listVal, maxItems) {
+      return listVal is list
+        && listVal.size() <= maxItems
+        && (listVal.size() == 0 || listVal[0] is number);
+    }
+
+    function isValidStatementsList(listVal) {
+      return listVal is list
+        && listVal.size() <= 15
+        && (listVal.size() == 0 || (
+          listVal[0] is map
+          && listVal[0].keys().hasOnly(['text', 'answer'])
+          && listVal[0].text is string
+          && listVal[0].text.size() <= 1000
+          && listVal[0].answer is bool
+        ));
+    }
+
+    function isValidPairsList(listVal) {
+      return listVal is list
+        && listVal.size() <= 15
+        && (listVal.size() == 0 || (
+          listVal[0] is map
+          && listVal[0].keys().hasOnly(['left', 'right'])
+          && listVal[0].left is string
+          && listVal[0].left.size() <= 1000
+          && listVal[0].right is string
+          && listVal[0].right.size() <= 1000
+        ));
     }
 
     // 3. Entity Validation Blueprints
@@ -80,6 +120,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'workspaceId', 'ownerUid', 'schoolName', 'academicYear',
+          'schoolAddress', 'principalName', 'principalNip', 'coordinatorName',
+          'globalToken', 'subjects', 'siteTitle', 'showDemoQuickAccess', 'syncVersion',
           'kkm', 'maxViolations', 'showScoreToStudent', 'showKeyToStudent',
           'createdAt', 'updatedAt'
         ])
@@ -87,6 +129,15 @@ service cloud.firestore {
         && data.ownerUid is string && isValidId(data.ownerUid)
         && data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200
         && data.academicYear is string && data.academicYear.size() >= 1 && data.academicYear.size() <= 40
+        && (!('schoolAddress' in data) || (data.schoolAddress is string && data.schoolAddress.size() <= 300))
+        && (!('principalName' in data) || (data.principalName is string && data.principalName.size() <= 160))
+        && (!('principalNip' in data) || (data.principalNip is string && data.principalNip.size() <= 80))
+        && (!('coordinatorName' in data) || (data.coordinatorName is string && data.coordinatorName.size() <= 160))
+        && (!('globalToken' in data) || (data.globalToken is string && data.globalToken.size() <= 40))
+        && (!('subjects' in data) || isValidStringList(data.subjects, 80, 120))
+        && (!('siteTitle' in data) || (data.siteTitle is string && data.siteTitle.size() <= 200))
+        && (!('showDemoQuickAccess' in data) || data.showDemoQuickAccess is bool)
+        && (!('syncVersion' in data) || (data.syncVersion is string && data.syncVersion.size() <= 64))
         && data.kkm is number && data.kkm >= 0 && data.kkm <= 100
         && data.maxViolations is number && data.maxViolations >= 1 && data.maxViolations <= 20
         && data.showScoreToStudent is bool
@@ -97,15 +148,27 @@ service cloud.firestore {
 
     function isValidExamPackage(data, workspaceId, packageId) {
       return data.keys().hasAll(['id', 'workspaceId', 'ownerUid', 'title', 'category', 'duration', 'launched', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'workspaceId', 'ownerUid', 'title', 'category', 'duration', 'description', 'launched', 'startTime', 'endTime', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'workspaceId', 'ownerUid', 'title', 'subject', 'category', 'duration',
+          'description', 'launched', 'showKey', 'tokenMode', 'customToken',
+          'targetMode', 'targetClasses', 'targetStudentIds', 'startTime', 'endTime',
+          'createdAt', 'updatedAt'
+        ])
         && data.id is string && data.id == packageId && isValidId(data.id)
         && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
         && data.ownerUid is string && isValidId(data.ownerUid)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && (!('subject' in data) || (data.subject is string && data.subject.size() <= 120))
         && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
         && data.duration is number && data.duration >= 1 && data.duration <= 600
         && (!('description' in data) || (data.description is string && data.description.size() <= 2000))
         && data.launched is bool
+        && (!('showKey' in data) || data.showKey is bool)
+        && (!('tokenMode' in data) || (data.tokenMode is string && data.tokenMode in ['global', 'custom']))
+        && (!('customToken' in data) || (data.customToken is string && data.customToken.size() <= 40))
+        && (!('targetMode' in data) || (data.targetMode is string && data.targetMode in ['MANUAL', 'ALL', 'CUSTOM']))
+        && (!('targetClasses' in data) || isValidStringList(data.targetClasses, 100, 80))
+        && (!('targetStudentIds' in data) || isValidStringList(data.targetStudentIds, 500, 128))
         && (!('startTime' in data) || (data.startTime is string && data.startTime.size() <= 16))
         && (!('endTime' in data) || (data.endTime is string && data.endTime.size() <= 16))
         && data.createdAt is timestamp
@@ -114,7 +177,11 @@ service cloud.firestore {
 
     function isValidQuestionItem(data, workspaceId, questionId) {
       return data.keys().hasAll(['id', 'workspaceId', 'packageId', 'ownerUid', 'type', 'prompt', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'workspaceId', 'packageId', 'ownerUid', 'type', 'stimulus', 'prompt', 'explanation', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'workspaceId', 'packageId', 'ownerUid', 'type', 'stimulus', 'prompt',
+          'promptImage', 'options', 'answerIndex', 'answerIndices', 'statements', 'pairs',
+          'targetClasses', 'targetStudentIds', 'explanation', 'createdAt', 'updatedAt'
+        ])
         && data.id is string && data.id == questionId && isValidId(data.id)
         && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
         && data.packageId is string && isValidId(data.packageId)
@@ -122,7 +189,57 @@ service cloud.firestore {
         && data.type is string && data.type in ['PG_SINGLE', 'PG_COMPLEX', 'TRUE_FALSE', 'MATCHING', 'ANALYTICAL']
         && (!('stimulus' in data) || (data.stimulus is string && data.stimulus.size() <= 8000))
         && data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 4000
+        && (!('promptImage' in data) || (data.promptImage is string && data.promptImage.size() <= 150000))
+        && (!('options' in data) || isValidStringList(data.options, 10, 2000))
+        && (!('answerIndex' in data) || (data.answerIndex is number && data.answerIndex >= 0 && data.answerIndex <= 20))
+        && (!('answerIndices' in data) || isValidNumberList(data.answerIndices, 10))
+        && (!('statements' in data) || isValidStatementsList(data.statements))
+        && (!('pairs' in data) || isValidPairsList(data.pairs))
+        && (!('targetClasses' in data) || isValidStringList(data.targetClasses, 100, 80))
+        && (!('targetStudentIds' in data) || isValidStringList(data.targetStudentIds, 500, 128))
         && (!('explanation' in data) || (data.explanation is string && data.explanation.size() <= 4000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMember(data, workspaceId, memberId) {
+      return data.keys().hasAll([
+          'id', 'workspaceId', 'ownerUid', 'role', 'roles', 'username', 'name',
+          'statusSiswa', 'extraTimePct', 'assignedPackages', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'workspaceId', 'ownerUid', 'role', 'roles', 'username', 'name',
+          'nis', 'nisn', 'pin', 'className', 'noAbsen', 'tempatLahir', 'tanggalLahir',
+          'email', 'alamat', 'noHp', 'jenisKelamin', 'statusSiswa', 'waliKelas',
+          'guruBk', 'tahunAjaran', 'category', 'extraTimePct', 'assignedPackages',
+          'sortOrder', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == memberId && isValidId(data.id)
+        && data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId)
+        && data.ownerUid is string && isValidId(data.ownerUid)
+        && data.role is string && data.role in ['admin', 'guru', 'proktor', 'pengawas', 'student']
+        && isValidStringList(data.roles, 5, 32)
+        && data.username is string && data.username.size() >= 1 && data.username.size() <= 120
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && (!('nis' in data) || (data.nis is string && data.nis.size() <= 40))
+        && (!('nisn' in data) || (data.nisn is string && data.nisn.size() <= 40))
+        && (!('pin' in data) || (data.pin is string && data.pin.size() <= 40))
+        && (!('className' in data) || (data.className is string && data.className.size() <= 80))
+        && (!('noAbsen' in data) || (data.noAbsen is string && data.noAbsen.size() <= 20))
+        && (!('tempatLahir' in data) || (data.tempatLahir is string && data.tempatLahir.size() <= 120))
+        && (!('tanggalLahir' in data) || (data.tanggalLahir is string && data.tanggalLahir.size() <= 32))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && (!('alamat' in data) || (data.alamat is string && data.alamat.size() <= 300))
+        && (!('noHp' in data) || (data.noHp is string && data.noHp.size() <= 40))
+        && (!('jenisKelamin' in data) || (data.jenisKelamin is string && data.jenisKelamin.size() <= 32))
+        && data.statusSiswa is string && data.statusSiswa.size() >= 1 && data.statusSiswa.size() <= 40
+        && (!('waliKelas' in data) || (data.waliKelas is string && data.waliKelas.size() <= 160))
+        && (!('guruBk' in data) || (data.guruBk is string && data.guruBk.size() <= 160))
+        && (!('tahunAjaran' in data) || (data.tahunAjaran is string && data.tahunAjaran.size() <= 40))
+        && (!('category' in data) || (data.category is string && data.category.size() <= 80))
+        && data.extraTimePct is number && data.extraTimePct >= 0 && data.extraTimePct <= 200
+        && isValidStringList(data.assignedPackages, 100, 128)
+        && (!('sortOrder' in data) || (data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 100000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -186,11 +303,11 @@ service cloud.firestore {
       allow update: if (isOwner(userId) || isAdmin())
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
-        && incoming().uid == existing().uid
-        && incoming().createdAt == existing().createdAt
+        && (!('uid' in existing()) || incoming().uid == existing().uid)
+        && ((!('createdAt' in existing()) && incoming().createdAt == request.time) || ('createdAt' in existing() && incoming().createdAt == existing().createdAt))
         && incoming().updatedAt == request.time
         && (isAdmin() || (
-          incoming().role == existing().role
+          (!('role' in existing()) ? incoming().role == 'student' : incoming().role == existing().role)
           && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'className', 'nis', 'updatedAt'])
         ));
       allow delete: if isAdmin() && isValidId(userId);
@@ -230,8 +347,9 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'schoolName', 'academicYear', 'kkm', 'maxViolations',
-          'showScoreToStudent', 'showKeyToStudent', 'updatedAt'
+          'schoolName', 'academicYear', 'schoolAddress', 'principalName', 'principalNip',
+          'coordinatorName', 'globalToken', 'subjects', 'siteTitle', 'showDemoQuickAccess',
+          'syncVersion', 'kkm', 'maxViolations', 'showScoreToStudent', 'showKeyToStudent', 'updatedAt'
         ]);
       allow delete: if isVerified() && isValidId(workspaceId) && (isAdmin() || existing().ownerUid == request.auth.uid);
 
@@ -242,9 +360,9 @@ service cloud.firestore {
         allow get: if isVerified()
           && isValidId(workspaceId)
           && isValidId(packageId)
-          && (isAdmin() || parentWorkspace().ownerUid == request.auth.uid || existing().launched == true);
+          && (isAdmin() || parentWorkspace().ownerUid == request.auth.uid);
         allow list: if isBootstrappedAdminEmail()
-          || (isVerified() && (resource.data.ownerUid == request.auth.uid || resource.data.launched == true));
+          || (isVerified() && resource.data.ownerUid == request.auth.uid);
         allow create: if isVerified()
           && isValidId(workspaceId)
           && isValidId(packageId)
@@ -265,8 +383,9 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'title', 'category', 'duration', 'description', 'launched',
-            'startTime', 'endTime', 'updatedAt'
+            'title', 'subject', 'category', 'duration', 'description', 'launched',
+            'showKey', 'tokenMode', 'customToken', 'targetMode', 'targetClasses',
+            'targetStudentIds', 'startTime', 'endTime', 'updatedAt'
           ]);
         allow delete: if isVerified()
           && isValidId(workspaceId)
@@ -304,12 +423,55 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'packageId', 'type', 'stimulus', 'prompt', 'explanation', 'updatedAt'
+            'packageId', 'type', 'stimulus', 'prompt', 'promptImage', 'options',
+            'answerIndex', 'answerIndices', 'statements', 'pairs', 'targetClasses',
+            'targetStudentIds', 'explanation', 'updatedAt'
           ]);
         allow delete: if isVerified()
           && isValidId(workspaceId)
           && isValidId(questionId)
           && (isAdmin() || parentWorkspaceQ().ownerUid == request.auth.uid);
+      }
+
+      match /members/{memberId} {
+        function parentWorkspaceM() {
+          return get(/databases/$(database)/documents/cbtWorkspaces/$(workspaceId)).data;
+        }
+        allow get: if isVerified()
+          && isValidId(workspaceId)
+          && isValidId(memberId)
+          && (isAdmin() || parentWorkspaceM().ownerUid == request.auth.uid);
+        allow list: if isBootstrappedAdminEmail()
+          || (isVerified() && resource.data.ownerUid == request.auth.uid);
+        allow create: if isVerified()
+          && isValidId(workspaceId)
+          && isValidId(memberId)
+          && exists(/databases/$(database)/documents/cbtWorkspaces/$(workspaceId))
+          && (isAdmin() || parentWorkspaceM().ownerUid == request.auth.uid)
+          && incoming().ownerUid == request.auth.uid
+          && isValidWorkspaceMember(incoming(), workspaceId, memberId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified()
+          && isValidId(workspaceId)
+          && isValidId(memberId)
+          && (isAdmin() || parentWorkspaceM().ownerUid == request.auth.uid)
+          && isValidWorkspaceMember(incoming(), workspaceId, memberId)
+          && incoming().id == existing().id
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'role', 'roles', 'username', 'name', 'nis', 'nisn', 'pin', 'className',
+            'noAbsen', 'tempatLahir', 'tanggalLahir', 'email', 'alamat', 'noHp',
+            'jenisKelamin', 'statusSiswa', 'waliKelas', 'guruBk', 'tahunAjaran',
+            'category', 'extraTimePct', 'assignedPackages', 'sortOrder', 'updatedAt'
+          ]);
+        allow delete: if isVerified()
+          && isValidId(workspaceId)
+          && isValidId(memberId)
+          && (isAdmin() || parentWorkspaceM().ownerUid == request.auth.uid);
       }
     }
 

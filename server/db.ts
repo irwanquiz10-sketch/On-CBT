@@ -11,13 +11,50 @@ import {
   type UserRole
 } from './seed.ts';
 
-const dataDir = path.resolve(process.cwd(), 'data');
-fs.mkdirSync(dataDir, { recursive: true });
-const dbPath = path.resolve(dataDir, 'cbt.db');
+const rawEnvDbPath = String(process.env.CBT_DB_PATH || '').trim();
+const dbPath = rawEnvDbPath
+  ? (path.isAbsolute(rawEnvDbPath) ? rawEnvDbPath : path.resolve(process.cwd(), rawEnvDbPath))
+  : path.resolve(process.cwd(), 'data', 'cbt.db');
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
 export const db = new DatabaseSync(dbPath);
 db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA synchronous = NORMAL;');
+db.exec('PRAGMA busy_timeout = 5000;');
 db.exec('PRAGMA foreign_keys = ON;');
+
+export function getDatabasePath(): string {
+  return dbPath;
+}
+
+export function checkpointDatabase(mode: 'PASSIVE' | 'TRUNCATE' = 'TRUNCATE'): void {
+  try {
+    db.exec(`PRAGMA wal_checkpoint(${mode});`);
+  } catch (err) {
+    console.warn(`SQLite WAL checkpoint (${mode}) warning:`, err);
+  }
+}
+
+export function closeDatabaseGracefully(): void {
+  checkpointDatabase('TRUNCATE');
+  try {
+    db.close();
+  } catch {
+    // ignore if already closed
+  }
+}
+
+const stateBootId = Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex');
+let stateMutationSeq = 0;
+
+export function getStateVersion(): string {
+  return `${stateBootId}:${stateMutationSeq}`;
+}
+
+export function bumpStateVersion(): string {
+  stateMutationSeq += 1;
+  return getStateVersion();
+}
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS settings (
@@ -352,6 +389,7 @@ export function saveSettings(settings: Partial<SeedSettings>): SeedSettings {
   db.prepare(
     'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
   ).run('app', JSON.stringify(merged));
+  bumpStateVersion();
   return merged;
 }
 
@@ -377,93 +415,98 @@ export function isAdminSetupRequired(): boolean {
 }
 
 export function ensureSeeded(): void {
+  const seedFlag = db.prepare('SELECT value_json FROM settings WHERE key = ?').get('seed_initialized_v1') as
+    | { value_json: string }
+    | undefined;
   const existingSettings = db.prepare('SELECT key FROM settings WHERE key = ?').get('app');
-  if (!existingSettings) {
-    saveSettings(createSeedSettings());
-  }
-
   const userCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
-  if ((userCountRow?.cnt || 0) === 0) {
-    const seedUsers = createSeedUsers();
-    const insertUser = db.prepare(`
-      INSERT INTO users (
-        id, role, roles_json, username, password_hash, password_is_nisn, pin_display,
-        name, nis, nisn, class_name, no_absen, tempat_lahir, tanggal_lahir,
-        email, foto, alamat, no_hp, jenis_kelamin, status_siswa, wali_kelas,
-        guru_bk, tahun_ajaran, category, extra_time_pct, assigned_packages_json, sort_order
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    seedUsers.forEach((u, idx) => {
-      const roles = normalizeUserRoles(u.roles, u.role);
-      const primaryRole = roles[0];
-      const pwHash = primaryRole === 'student' && u.defaultPlainPassword
-        ? hashPassword(u.defaultPlainPassword)
-        : '';
-      const isNisn = primaryRole === 'student' ? 1 : 0;
-      insertUser.run(
-        u.id,
-        primaryRole,
-        JSON.stringify(roles),
-        u.username,
-        pwHash,
-        isNisn,
-        u.pin || '',
-        u.name,
-        u.nis,
-        u.nisn,
-        u.className,
-        u.noAbsen || '',
-        u.tempatLahir || '',
-        u.tanggalLahir || '',
-        u.email || '',
-        u.foto || '',
-        u.alamat || '',
-        u.noHp || '',
-        u.jenisKelamin || '',
-        u.statusSiswa || 'Aktif',
-        u.waliKelas || '',
-        u.guruBk || '',
-        u.tahunAjaran || '2026/2027',
-        u.category,
-        u.extraTimePct,
-        JSON.stringify(u.assignedPackages || []),
-        idx
-      );
-    });
-  } else {
-    // Normalize any legacy seed or siswa<nis> accounts automatically to NIS / NISN
-    const rows = getAllUserRows();
-    const updateCred = db.prepare(`
-      UPDATE users
-      SET username = ?, password_hash = ?, password_is_nisn = 1, pin_display = ?, status_siswa = 'Aktif'
-      WHERE id = ?
-    `);
-    rows.forEach((r) => {
-      if (!isUserStaff(r) && hasUserRole(r, 'student') && r.nis && r.nisn) {
-        const lowerUser = String(r.username || '').toLowerCase();
-        const isLegacyUsername =
-          ['ahmad', 'nadia', 'bagas', 'citra'].includes(lowerUser) ||
-          lowerUser === `siswa${r.nis.toLowerCase()}`;
-        if (isLegacyUsername) {
-          const targetUsername = resolveUniqueUsername(r.nis, r.id);
-          updateCred.run(targetUsername, hashPassword(r.nisn), r.nisn, r.id);
-        }
-      }
-    });
-  }
-
   const pkgCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM packages').get() as { cnt: number };
-  if ((pkgCountRow?.cnt || 0) === 0) {
-    const pkgs = createSeedPackages();
-    const insPkg = db.prepare('INSERT INTO packages (id, data_json, sort_order) VALUES (?, ?, ?)');
-    pkgs.forEach((p, idx) => insPkg.run(p.id, JSON.stringify(p), idx));
 
-    const qs = createSeedQuestions();
-    const insQ = db.prepare(
-      'INSERT INTO questions (id, package_id, data_json, sort_order) VALUES (?, ?, ?, ?)'
-    );
-    qs.forEach((q, idx) => insQ.run(q.id, q.packageId, JSON.stringify(q), idx));
+  if (seedFlag) {
+    if (!existingSettings) {
+      saveSettings(createSeedSettings());
+    }
+    return;
   }
+
+  const alreadyHasData =
+    Boolean(existingSettings) ||
+    (userCountRow?.cnt || 0) > 0 ||
+    (pkgCountRow?.cnt || 0) > 0;
+
+  if (alreadyHasData) {
+    if (!existingSettings) {
+      saveSettings(createSeedSettings());
+    }
+    db.prepare(
+      'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
+    ).run('seed_initialized_v1', '"1"');
+    return;
+  }
+
+  saveSettings(createSeedSettings());
+
+  const seedUsers = createSeedUsers();
+  const insertUser = db.prepare(`
+    INSERT INTO users (
+      id, role, roles_json, username, password_hash, password_is_nisn, pin_display,
+      name, nis, nisn, class_name, no_absen, tempat_lahir, tanggal_lahir,
+      email, foto, alamat, no_hp, jenis_kelamin, status_siswa, wali_kelas,
+      guru_bk, tahun_ajaran, category, extra_time_pct, assigned_packages_json, sort_order
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  seedUsers.forEach((u, idx) => {
+    const roles = normalizeUserRoles(u.roles, u.role);
+    const primaryRole = roles[0];
+    const pwHash = primaryRole === 'student' && u.defaultPlainPassword
+      ? hashPassword(u.defaultPlainPassword)
+      : '';
+    const isNisn = primaryRole === 'student' ? 1 : 0;
+    insertUser.run(
+      u.id,
+      primaryRole,
+      JSON.stringify(roles),
+      u.username,
+      pwHash,
+      isNisn,
+      u.pin || '',
+      u.name,
+      u.nis,
+      u.nisn,
+      u.className,
+      u.noAbsen || '',
+      u.tempatLahir || '',
+      u.tanggalLahir || '',
+      u.email || '',
+      u.foto || '',
+      u.alamat || '',
+      u.noHp || '',
+      u.jenisKelamin || '',
+      u.statusSiswa || 'Aktif',
+      u.waliKelas || '',
+      u.guruBk || '',
+      u.tahunAjaran || '2026/2027',
+      u.category,
+      u.extraTimePct,
+      JSON.stringify(u.assignedPackages || []),
+      idx
+    );
+  });
+
+  const pkgs = createSeedPackages();
+  const insPkg = db.prepare('INSERT INTO packages (id, data_json, sort_order) VALUES (?, ?, ?)');
+  pkgs.forEach((p, idx) => insPkg.run(p.id, JSON.stringify(p), idx));
+
+  const qs = createSeedQuestions();
+  const insQ = db.prepare(
+    'INSERT INTO questions (id, package_id, data_json, sort_order) VALUES (?, ?, ?, ?)'
+  );
+  qs.forEach((q, idx) => insQ.run(q.id, q.packageId, JSON.stringify(q), idx));
+
+  db.prepare(
+    'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
+  ).run('seed_initialized_v1', '"1"');
+  checkpointDatabase('TRUNCATE');
 }
 
 export function resolveUniqueUsername(desired: string, excludeUserId?: string): string {
@@ -561,6 +604,7 @@ export function getAllBroadcasts(): any[] {
 
 export function getFullAdminState() {
   return {
+    version: getStateVersion(),
     settings: getSettings(),
     users: getAllUserRows().map(rowToApiUser),
     packages: getAllPackages(),
@@ -582,11 +626,34 @@ export function syncAdminFullState(
       : getUserRoles(callerOrAdminId);
   const isFullAdmin = callerRoles.includes('admin');
   const canEditTeachingData = isFullAdmin || callerRoles.includes('guru');
+  const canManageExamOps = isFullAdmin || callerRoles.includes('proktor') || callerRoles.includes('pengawas');
+  const explicitDeletes = Boolean(payload?.explicitDeletes);
+  const delSet = (bucket: string): Set<string> => {
+    const list = payload?.deletes?.[bucket];
+    if (!Array.isArray(list)) return new Set<string>();
+    return new Set(list.map((v: unknown) => String(v || '').trim()).filter(Boolean));
+  };
+  const delUsers = delSet('users');
+  const delPackages = delSet('packages');
+  const delQuestions = delSet('questions');
+  const delSessions = delSet('sessions');
+  const delResults = delSet('results');
+  const delBroadcasts = delSet('broadcasts');
+  const deletedUserIds = new Set<string>();
+  const deletedPackageIds = new Set<string>();
 
   db.exec('BEGIN IMMEDIATE;');
   try {
     if (isFullAdmin && payload.settings && typeof payload.settings === 'object') {
-      saveSettings(payload.settings);
+      saveSettings({
+        ...payload.settings,
+        settingsUpdatedAt: new Date().toISOString()
+      });
+    } else if (canManageExamOps && payload.settings && typeof payload.settings === 'object') {
+      const nextToken = String(payload.settings.globalToken || '').trim().toUpperCase().slice(0, 40);
+      if (nextToken) {
+        saveSettings({ globalToken: nextToken });
+      }
     }
 
     if (canEditTeachingData && Array.isArray(payload.users)) {
@@ -678,11 +745,6 @@ export function syncAdminFullState(
         const isPureStudent = hasStudent && !hasStaff;
 
         incomingIds.add(userId);
-        const nis = String(u.nis || (hasStudent ? '' : '-')).trim();
-        const nisn = String(u.nisn || (hasStudent ? '' : '-')).trim();
-        const desiredUser = String(u.username || (hasStudent ? nis : '') || '').trim();
-        const username = resolveUniqueUsername(desiredUser || userId, userId);
-
         const explicitPw =
           typeof u.newPassword === 'string' && u.newPassword.trim()
             ? u.newPassword.trim()
@@ -692,6 +754,34 @@ export function syncAdminFullState(
               ? u.password.trim()
               : '';
 
+        const rawUser = String(u.username || '').trim();
+        const rawNis = String(u.nis || '').trim();
+        const rawNisn = String(u.nisn || '').trim();
+        let nis = rawNis === '-' ? '' : rawNis;
+        let nisn = rawNisn === '-' ? '' : rawNisn;
+
+        if (isPureStudent) {
+          if (!nis) nis = rawUser || (prev?.nis && prev.nis !== '-' ? prev.nis : '');
+          if (!nisn) nisn = explicitPw || String(u.pin || '').trim() || (prev?.nisn && prev.nisn !== '-' ? prev.nisn : '') || nis;
+        } else {
+          if (!nis) nis = hasStudent ? '' : '-';
+          if (!nisn) nisn = hasStudent ? '' : '-';
+        }
+
+        const shouldFollowNisUsername =
+          isPureStudent &&
+          prev &&
+          prev.nis &&
+          prev.username === prev.nis &&
+          nis &&
+          nis !== prev.nis &&
+          (!rawUser || rawUser === prev.username);
+
+        const desiredUser = shouldFollowNisUsername
+          ? nis
+          : String(rawUser || (hasStudent ? nis : '') || '').trim();
+        const username = resolveUniqueUsername(desiredUser || userId, userId);
+
         let pwHash = prev ? prev.password_hash : '';
         let pwIsNisn = prev ? prev.password_is_nisn : isPureStudent ? 1 : 0;
         let pinDisp = prev ? prev.pin_display : String(u.pin || '').trim();
@@ -700,6 +790,17 @@ export function syncAdminFullState(
           pwHash = prev ? prev.password_hash : '';
           pwIsNisn = 0;
           pinDisp = '';
+        } else if (
+          prev &&
+          isPureStudent &&
+          prev.password_is_nisn === 1 &&
+          nisn &&
+          prev.nisn !== nisn &&
+          (!u.newPassword || explicitPw === prev.nisn || !explicitPw)
+        ) {
+          pwHash = hashPassword(nisn);
+          pwIsNisn = 1;
+          pinDisp = nisn;
         } else if (explicitPw) {
           if (
             prev &&
@@ -721,10 +822,6 @@ export function syncAdminFullState(
           pwHash = hashPassword(fallbackPw);
           pwIsNisn = nisn && fallbackPw === nisn ? 1 : 0;
           pinDisp = String(u.pin || fallbackPw);
-        } else if (prev && isPureStudent && prev.password_is_nisn === 1 && nisn && prev.nisn !== nisn) {
-          pwHash = hashPassword(nisn);
-          pwIsNisn = 1;
-          pinDisp = nisn;
         } else if (hasStaff) {
           pwIsNisn = 0;
           pinDisp = '';
@@ -779,85 +876,269 @@ export function syncAdminFullState(
 
       const delUser = db.prepare('DELETE FROM users WHERE id = ?');
       existingRows.forEach((r) => {
-        if (!incomingIds.has(r.id) && r.id !== callerId && r.id !== 'adm_1') {
-          if (!isFullAdmin && isUserStaff(r)) return;
+        if (r.id === callerId || r.id === 'adm_1') return;
+        if (!isFullAdmin && isUserStaff(r)) return;
+        const shouldDelete = explicitDeletes
+          ? delUsers.has(r.id) && !incomingIds.has(r.id)
+          : !incomingIds.has(r.id);
+        if (shouldDelete) {
           delUser.run(r.id);
           delAuthForUser.run(r.id);
+          deletedUserIds.add(r.id);
         }
       });
     }
 
     if (canEditTeachingData && Array.isArray(payload.packages)) {
-      db.prepare('DELETE FROM packages').run();
-      const insPkg = db.prepare('INSERT INTO packages (id, data_json, sort_order) VALUES (?, ?, ?)');
+      const existingPkgRows = db.prepare('SELECT id FROM packages').all() as Array<{ id: string }>;
+      const incomingPkgIds = new Set<string>();
+      const upsertPkg = db.prepare(
+        `INSERT INTO packages (id, data_json, sort_order)
+         VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           data_json = excluded.data_json,
+           sort_order = excluded.sort_order`
+      );
       payload.packages.forEach((p: any, idx: number) => {
-        if (p && p.id) insPkg.run(String(p.id), JSON.stringify(p), idx);
+        if (!p || !p.id) return;
+        const pkgId = String(p.id);
+        incomingPkgIds.add(pkgId);
+        upsertPkg.run(pkgId, JSON.stringify(p), idx);
+      });
+
+      const delPkgStmt = db.prepare('DELETE FROM packages WHERE id = ?');
+      const delQByPkgStmt = db.prepare('DELETE FROM questions WHERE package_id = ?');
+      existingPkgRows.forEach((row) => {
+        const shouldDelete = explicitDeletes
+          ? delPackages.has(row.id) && !incomingPkgIds.has(row.id)
+          : !incomingPkgIds.has(row.id);
+        if (shouldDelete) {
+          delPkgStmt.run(row.id);
+          delQByPkgStmt.run(row.id);
+          deletedPackageIds.add(row.id);
+        }
+      });
+    } else if (!canEditTeachingData && canManageExamOps && Array.isArray(payload.packages)) {
+      const incomingById = new Map<string, any>();
+      payload.packages.forEach((p: any) => {
+        if (p && p.id) incomingById.set(String(p.id), p);
+      });
+      const existingPkgRows = db
+        .prepare('SELECT id, data_json FROM packages')
+        .all() as Array<{ id: string; data_json: string }>;
+      const updPkgToken = db.prepare('UPDATE packages SET data_json = ? WHERE id = ?');
+      existingPkgRows.forEach((row) => {
+        const inc = incomingById.get(row.id);
+        if (!inc) return;
+        try {
+          const parsed = JSON.parse(row.data_json);
+          const nextMode = inc.tokenMode === 'custom' ? 'custom' : 'global';
+          const nextCustom = typeof inc.customToken === 'string' ? inc.customToken.trim().toUpperCase().slice(0, 40) : parsed.customToken;
+          if (parsed.tokenMode !== nextMode || parsed.customToken !== nextCustom) {
+            parsed.tokenMode = nextMode;
+            parsed.customToken = nextCustom;
+            updPkgToken.run(JSON.stringify(parsed), row.id);
+          }
+        } catch {
+          // ignore malformed row
+        }
       });
     }
 
     if (canEditTeachingData && Array.isArray(payload.questions)) {
-      db.prepare('DELETE FROM questions').run();
-      const insQ = db.prepare(
-        'INSERT INTO questions (id, package_id, data_json, sort_order) VALUES (?, ?, ?, ?)'
+      const existingQRows = db.prepare('SELECT id, package_id FROM questions').all() as Array<{
+        id: string;
+        package_id: string;
+      }>;
+      const incomingQIds = new Set<string>();
+      const upsertQ = db.prepare(
+        `INSERT INTO questions (id, package_id, data_json, sort_order)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           package_id = excluded.package_id,
+           data_json = excluded.data_json,
+           sort_order = excluded.sort_order`
       );
       payload.questions.forEach((q: any, idx: number) => {
-        if (q && q.id) insQ.run(String(q.id), String(q.packageId || ''), JSON.stringify(q), idx);
+        if (!q || !q.id) return;
+        const qId = String(q.id);
+        const pkgId = String(q.packageId || '');
+        if (deletedPackageIds.has(pkgId)) return;
+        incomingQIds.add(qId);
+        upsertQ.run(qId, pkgId, JSON.stringify(q), idx);
+      });
+
+      const delQStmt = db.prepare('DELETE FROM questions WHERE id = ?');
+      existingQRows.forEach((row) => {
+        const shouldDelete = explicitDeletes
+          ? (delQuestions.has(row.id) || deletedPackageIds.has(row.package_id)) && !incomingQIds.has(row.id)
+          : !incomingQIds.has(row.id);
+        if (shouldDelete) {
+          delQStmt.run(row.id);
+        }
       });
     }
 
     if (Array.isArray(payload.sessions)) {
-      db.prepare('DELETE FROM sessions').run();
-      const insS = db.prepare(
-        'INSERT INTO sessions (id, student_id, package_id, data_json, updated_at) VALUES (?, ?, ?, ?, ?)'
+      const existingSessionRows = db
+        .prepare('SELECT id, student_id, package_id, data_json, updated_at FROM sessions')
+        .all() as Array<{
+          id: string;
+          student_id: string;
+          package_id: string;
+          data_json: string;
+          updated_at: string;
+        }>;
+      const existingSessionById = new Map(existingSessionRows.map((r) => [r.id, r]));
+      const existingSessionByPair = new Map(
+        existingSessionRows.map((r) => [`${r.student_id}::${r.package_id}`, r])
       );
+      const upsertSess = db.prepare(
+        `INSERT INTO sessions (id, student_id, package_id, data_json, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           student_id = excluded.student_id,
+           package_id = excluded.package_id,
+           data_json = excluded.data_json,
+           updated_at = excluded.updated_at`
+      );
+      const incomingSessIds = new Set<string>();
+
       payload.sessions.forEach((s: any) => {
-        if (s && s.id) {
-          insS.run(
-            String(s.id),
-            String(s.studentId || ''),
-            String(s.packageId || ''),
-            JSON.stringify(s),
-            String(s.updatedAt || new Date().toISOString())
-          );
+        if (!s || !s.id) return;
+        const sessId = String(s.id);
+        const stuId = String(s.studentId || '');
+        const pkgId = String(s.packageId || '');
+        if (deletedUserIds.has(stuId) || deletedPackageIds.has(pkgId)) return;
+        incomingSessIds.add(sessId);
+
+        const existingRow =
+          existingSessionById.get(sessId) || existingSessionByPair.get(`${stuId}::${pkgId}`);
+        const incomingUpdatedAt = String(s.updatedAt || new Date().toISOString());
+
+        if (existingRow) {
+          let existingParsed: any = null;
+          try {
+            existingParsed = JSON.parse(existingRow.data_json);
+          } catch {
+            existingParsed = null;
+          }
+          // Never downgrade an already finished exam session or overwrite newer live student state
+          if (existingParsed?.status === 'Selesai' && s.status !== 'Selesai') return;
+          const existingMs = Date.parse(existingRow.updated_at || existingParsed?.updatedAt || '') || 0;
+          const incomingMs = Date.parse(incomingUpdatedAt) || 0;
+          if (incomingMs <= existingMs) return;
+
+          upsertSess.run(existingRow.id, stuId, pkgId, JSON.stringify({ ...s, id: existingRow.id }), incomingUpdatedAt);
+          return;
+        }
+
+        upsertSess.run(sessId, stuId, pkgId, JSON.stringify(s), incomingUpdatedAt);
+      });
+
+      const delSessStmt = db.prepare('DELETE FROM sessions WHERE id = ?');
+      existingSessionRows.forEach((row) => {
+        const cascadeDeleted = deletedUserIds.has(row.student_id) || deletedPackageIds.has(row.package_id);
+        const explicitTarget = explicitDeletes && delSessions.has(row.id) && !incomingSessIds.has(row.id);
+        if (cascadeDeleted || explicitTarget) {
+          delSessStmt.run(row.id);
         }
       });
     }
 
     if (Array.isArray(payload.results)) {
-      db.prepare('DELETE FROM results').run();
-      const insR = db.prepare(
-        'INSERT INTO results (id, student_id, package_id, data_json, submitted_at) VALUES (?, ?, ?, ?, ?)'
+      const existingResultRows = db
+        .prepare('SELECT id, student_id, package_id, data_json, submitted_at FROM results')
+        .all() as Array<{
+          id: string;
+          student_id: string;
+          package_id: string;
+          data_json: string;
+          submitted_at: string;
+        }>;
+      const existingResById = new Map(existingResultRows.map((r) => [r.id, r]));
+      const upsertRes = db.prepare(
+        `INSERT INTO results (id, student_id, package_id, data_json, submitted_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           student_id = excluded.student_id,
+           package_id = excluded.package_id,
+           data_json = excluded.data_json,
+           submitted_at = excluded.submitted_at`
       );
+      const incomingResIds = new Set<string>();
+
       payload.results.forEach((r: any) => {
-        if (r && r.id) {
-          insR.run(
-            String(r.id),
-            String(r.studentId || ''),
-            String(r.packageId || ''),
-            JSON.stringify(r),
-            String(r.submittedAt || new Date().toISOString())
-          );
+        if (!r || !r.id) return;
+        const resId = String(r.id);
+        const stuId = String(r.studentId || '');
+        const pkgId = String(r.packageId || '');
+        if (deletedUserIds.has(stuId) || deletedPackageIds.has(pkgId)) return;
+        incomingResIds.add(resId);
+
+        const existingRow = existingResById.get(resId);
+        const submittedAt = String(r.submittedAt || new Date().toISOString());
+        if (existingRow) {
+          let existingParsed: any = null;
+          try {
+            existingParsed = JSON.parse(existingRow.data_json);
+          } catch {
+            existingParsed = null;
+          }
+          const incomingEditMs = Date.parse(String(r.editedAt || '')) || 0;
+          const existingEditMs = Date.parse(String(existingParsed?.editedAt || '')) || 0;
+          const incomingSubMs = Date.parse(submittedAt) || 0;
+          const existingSubMs = Date.parse(existingRow.submitted_at || '') || 0;
+
+          if (incomingEditMs > existingEditMs || incomingSubMs > existingSubMs) {
+            upsertRes.run(resId, stuId, pkgId, JSON.stringify(r), submittedAt);
+          }
+          return;
+        }
+
+        upsertRes.run(resId, stuId, pkgId, JSON.stringify(r), submittedAt);
+      });
+
+      const delResStmt = db.prepare('DELETE FROM results WHERE id = ?');
+      existingResultRows.forEach((row) => {
+        const cascadeDeleted = deletedUserIds.has(row.student_id) || deletedPackageIds.has(row.package_id);
+        const explicitTarget = explicitDeletes && delResults.has(row.id) && !incomingResIds.has(row.id);
+        if (cascadeDeleted || explicitTarget) {
+          delResStmt.run(row.id);
         }
       });
     }
 
     if (Array.isArray(payload.broadcasts)) {
-      db.prepare('DELETE FROM broadcasts').run();
-      const insB = db.prepare(
-        'INSERT INTO broadcasts (id, data_json, created_at) VALUES (?, ?, ?)'
+      const existingBcRows = db.prepare('SELECT id FROM broadcasts').all() as Array<{ id: string }>;
+      const incomingBcIds = new Set<string>();
+      const upsertBc = db.prepare(
+        `INSERT INTO broadcasts (id, data_json, created_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           data_json = excluded.data_json,
+           created_at = excluded.created_at`
       );
       payload.broadcasts.forEach((b: any) => {
-        if (b && b.id) {
-          insB.run(
-            String(b.id),
-            JSON.stringify(b),
-            String(b.createdAt || new Date().toISOString())
-          );
-        }
+        if (!b || !b.id) return;
+        const bcId = String(b.id);
+        incomingBcIds.add(bcId);
+        upsertBc.run(bcId, JSON.stringify(b), String(b.createdAt || new Date().toISOString()));
       });
+
+      if (explicitDeletes && delBroadcasts.size > 0) {
+        const delBcStmt = db.prepare('DELETE FROM broadcasts WHERE id = ?');
+        existingBcRows.forEach((row) => {
+          if (delBroadcasts.has(row.id) && !incomingBcIds.has(row.id)) {
+            delBcStmt.run(row.id);
+          }
+        });
+      }
     }
 
     db.exec('COMMIT;');
+    bumpStateVersion();
+    checkpointDatabase('TRUNCATE');
   } catch (err) {
     db.exec('ROLLBACK;');
     throw err;
@@ -894,9 +1175,76 @@ export function activateStudentsToNisNisn(studentIds?: string[]): {
     throw err;
   }
 
+  bumpStateVersion();
+  checkpointDatabase('TRUNCATE');
+
   return {
     updatedCount,
     users: getAllUserRows().map(rowToApiUser)
+  };
+}
+
+export function createBroadcastRecord(input: {
+  id?: string;
+  targetId: string;
+  message: string;
+  createdAt?: string;
+}): { id: string; targetId: string; message: string; createdAt: string } {
+  const id = String(input.id || `bc_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`).trim();
+  const targetId = String(input.targetId || 'ALL').trim() || 'ALL';
+  const message = String(input.message || '').trim().slice(0, 1000);
+  const createdAt = String(input.createdAt || new Date().toISOString());
+  const record = { id, targetId, message, createdAt };
+  db.prepare(
+    `INSERT INTO broadcasts (id, data_json, created_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, created_at = excluded.created_at`
+  ).run(id, JSON.stringify(record), createdAt);
+  bumpStateVersion();
+  checkpointDatabase('PASSIVE');
+  return record;
+}
+
+export function updateGlobalTokenConfig(input: {
+  globalToken?: string;
+  syncAllPackages?: boolean;
+}): { globalToken: string; packages: any[] } {
+  const curSettings = getSettings();
+  const nextToken = String(input.globalToken || curSettings.globalToken || 'AKM26X')
+    .trim()
+    .toUpperCase()
+    .slice(0, 40) || curSettings.globalToken;
+
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    saveSettings({ globalToken: nextToken });
+    if (input.syncAllPackages) {
+      const pkgRows = db
+        .prepare('SELECT id, data_json FROM packages ORDER BY sort_order ASC, rowid ASC')
+        .all() as Array<{ id: string; data_json: string }>;
+      const updPkg = db.prepare('UPDATE packages SET data_json = ? WHERE id = ?');
+      pkgRows.forEach((row) => {
+        try {
+          const parsed = JSON.parse(row.data_json);
+          if (parsed.tokenMode !== 'global') {
+            parsed.tokenMode = 'global';
+            updPkg.run(JSON.stringify(parsed), row.id);
+          }
+        } catch {
+          // ignore malformed package
+        }
+      });
+    }
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+  bumpStateVersion();
+  checkpointDatabase('PASSIVE');
+  return {
+    globalToken: nextToken,
+    packages: getAllPackages()
   };
 }
 
@@ -972,7 +1320,13 @@ export function resetDatabaseToSeedPreservingAdmin(): void {
     );
     createSeedQuestions().forEach((q, idx) => insQ.run(q.id, q.packageId, JSON.stringify(q), idx));
 
+    db.prepare(
+      'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
+    ).run('seed_initialized_v1', '"1"');
+
     db.exec('COMMIT;');
+    bumpStateVersion();
+    checkpointDatabase('TRUNCATE');
   } catch (err) {
     db.exec('ROLLBACK;');
     throw err;
@@ -993,8 +1347,10 @@ export function isStudentTargetedByPackage(pkg: any, stu: ApiUser): boolean {
   if (mode === 'CUSTOM') {
     const clsList: string[] = Array.isArray(pkg.targetClasses) ? pkg.targetClasses : [];
     const stuList: string[] = Array.isArray(pkg.targetStudentIds) ? pkg.targetStudentIds : [];
-    const stuCls = String(stu.className || '').trim().toLowerCase();
-    const matchCls = clsList.some((c) => String(c || '').trim().toLowerCase() === stuCls);
+    const stuCls = String(stu.className || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const matchCls = clsList.some(
+      (c) => String(c || '').replace(/\s+/g, ' ').trim().toLowerCase() === stuCls
+    );
     const matchStu = stuList.includes(stu.id);
     return matchCls || matchStu;
   }
@@ -1006,16 +1362,37 @@ export function isQuestionVisibleToStudent(q: any, stu: ApiUser): boolean {
   const hasCls = Array.isArray(q.targetClasses) && q.targetClasses.length > 0;
   const hasStu = Array.isArray(q.targetStudentIds) && q.targetStudentIds.length > 0;
   if (!hasCls && !hasStu) return true;
-  const stuCls = String(stu.className || '').trim().toLowerCase();
+  const stuCls = String(stu.className || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const matchCls =
-    hasCls && q.targetClasses.some((c: string) => String(c || '').trim().toLowerCase() === stuCls);
+    hasCls &&
+    q.targetClasses.some(
+      (c: string) => String(c || '').replace(/\s+/g, ' ').trim().toLowerCase() === stuCls
+    );
   const matchStu = hasStu && q.targetStudentIds.includes(stu.id);
   return matchCls || matchStu;
 }
 
+export function getNowWibHHMM(): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Jakarta',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).formatToParts(new Date());
+    const hh = parts.find((p) => p.type === 'hour')?.value || '00';
+    const mm = parts.find((p) => p.type === 'minute')?.value || '00';
+    return `${hh === '24' ? '00' : hh}:${mm}`;
+  } catch {
+    const d = new Date(Date.now() + 7 * 60 * 60 * 1000);
+    return (
+      String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0')
+    );
+  }
+}
+
 export function isScheduleOpen(pkg: any): boolean {
-  const d = new Date();
-  const now = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  const now = getNowWibHHMM();
   const start = pkg.startTime || '00:00';
   const end = pkg.endTime || '23:59';
   if (start <= end) return now >= start && now <= end;

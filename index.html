@@ -34,6 +34,9 @@
     :root {
       color-scheme: light;
     }
+    html, body {
+      overflow-x: clip;
+    }
     body {
       font-family: 'Inter', system-ui, sans-serif;
       background-color: #F8FAFC;
@@ -848,14 +851,74 @@
       // =========================================================================
       const FULLSTACK_APP_URL = 'https://ais-pre-g2c3ismaxiayrspy2uzkmg-214060170017.asia-northeast1.run.app';
       const STATIC_ADMIN_KEY = 'cbt_static_admin_pass_v1';
+      const SESSION_TOKEN_STORAGE_KEY = 'cbt_session_token_v1';
+      const SESSION_PORTAL_STORAGE_KEY = 'cbt_portal_mode_v1';
+      const SESSION_ADMIN_TAB_KEY = 'cbt_admin_tab_v1';
+      const SESSION_STUDENT_TAB_KEY = 'cbt_student_tab_v1';
       let state = createSeedData();
-      let authToken = null; // Disimpan strictly di memori JS (tidak di localStorage/sessionStorage)
+      let authToken = null;
+      let detectedApiBase = '';
+      let onlineListenerAttached = false;
       let currentUser = null;
       let currentUserId = null;
       let publicBootstrap = { backendAvailable: true, adminSetupRequired: false, demoStudents: [] };
+
+      function readSessionStorage(key) {
+        try {
+          return sessionStorage.getItem(key) || '';
+        } catch {
+          return '';
+        }
+      }
+      function writeSessionStorage(key, val) {
+        try {
+          if (val) sessionStorage.setItem(key, String(val));
+          else sessionStorage.removeItem(key);
+        } catch {}
+      }
+      function persistAuthSession() {
+        if (authToken && authToken !== 'STATIC_LOCAL_SESSION') {
+          writeSessionStorage(SESSION_TOKEN_STORAGE_KEY, authToken);
+          writeSessionStorage(SESSION_PORTAL_STORAGE_KEY, uiState.portalMode || 'auto');
+          writeSessionStorage(SESSION_ADMIN_TAB_KEY, uiState.adminTab || 'dashboard');
+          writeSessionStorage(SESSION_STUDENT_TAB_KEY, uiState.studentTab || 'exams');
+        }
+      }
+      function clearPersistedAuthSession() {
+        writeSessionStorage(SESSION_TOKEN_STORAGE_KEY, '');
+        writeSessionStorage(SESSION_PORTAL_STORAGE_KEY, '');
+        writeSessionStorage(SESSION_ADMIN_TAB_KEY, '');
+        writeSessionStorage(SESSION_STUDENT_TAB_KEY, '');
+      }
       let adminSyncTimer = null;
+      let adminSyncRetryTimer = null;
       let adminSyncInFlight = false;
       let adminSyncQueued = false;
+      let adminDirtyPending = false;
+      let stateHydratedAsAdminFull = false;
+      let lastKnownServerVersion = '';
+      let lastSyncOutageToastAt = 0;
+      let liveSyncInFlight = false;
+      let lastCloudSyncSignature = '';
+      const pendingStateDeletes = {
+        users: new Set(),
+        packages: new Set(),
+        questions: new Set(),
+        sessions: new Set(),
+        results: new Set(),
+        broadcasts: new Set()
+      };
+      function clearPendingStateDeletes() {
+        Object.values(pendingStateDeletes).forEach(s => s.clear());
+      }
+      function markDeletedIds(bucket, ids) {
+        const set = pendingStateDeletes[bucket];
+        if (!set || !Array.isArray(ids)) return;
+        ids.forEach(id => {
+          const val = String(id || '').trim();
+          if (val) set.add(val);
+        });
+      }
       let examSyncInFlight = false;
       let examSyncQueued = false;
 
@@ -920,9 +983,15 @@
       };
 
       let cloudSyncTimer = null;
+      let cloudReconcileTimer = null;
+      let cloudReconcileInFlight = false;
+      let lastCloudReconcileKey = '';
       window.addEventListener('cbt-cloud-update', (ev) => {
         if (ev && ev.detail) {
           uiState.cloudSnapshot = ev.detail;
+          if (typeof scheduleCloudReconcile === 'function') {
+            scheduleCloudReconcile('auto');
+          }
           const modalRoot = document.getElementById('modal-root');
           if ((!modalRoot || modalRoot.classList.contains('hidden')) && (uiState.adminTab === 'aihub' || uiState.adminTab === 'settings')) {
             renderAdminContentOnly();
@@ -955,6 +1024,7 @@
           const customBase = (localStorage.getItem('cbt_api_base') || '').trim().replace(/\/+$/, '');
           if (customBase) return customBase + url;
         } catch {}
+        if (detectedApiBase) return detectedApiBase + url;
         return url;
       }
 
@@ -985,7 +1055,11 @@
             clearTimeout(adminSyncTimer);
             adminSyncTimer = null;
           }
+          stateHydratedAsAdminFull = false;
+          clearPendingStateDeletes();
+          lastCloudSyncSignature = '';
           authToken = null;
+          clearPersistedAuthSession();
           currentUser = null;
           currentUserId = null;
           uiState.exam = null;
@@ -1058,28 +1132,84 @@
           results: Array.isArray(nextState.results) ? nextState.results : [],
           broadcasts: Array.isArray(nextState.broadcasts) ? nextState.broadcasts : []
         };
+        if (nextState.version) {
+          lastKnownServerVersion = String(nextState.version);
+        }
+        stateHydratedAsAdminFull = true;
         const updatedMe = state.users.find(u => u.id === (currentUserId || currentUser?.id));
         if (updatedMe) currentUser = updatedMe;
       }
 
+      function snapshotPendingDeletes() {
+        return {
+          users: Array.from(pendingStateDeletes.users),
+          packages: Array.from(pendingStateDeletes.packages),
+          questions: Array.from(pendingStateDeletes.questions),
+          sessions: Array.from(pendingStateDeletes.sessions),
+          results: Array.from(pendingStateDeletes.results),
+          broadcasts: Array.from(pendingStateDeletes.broadcasts)
+        };
+      }
+
+      function clearConfirmedDeletes(sentDeletes) {
+        if (!sentDeletes) return;
+        Object.keys(pendingStateDeletes).forEach(key => {
+          const sent = Array.isArray(sentDeletes[key]) ? sentDeletes[key] : [];
+          sent.forEach(id => pendingStateDeletes[key].delete(id));
+        });
+      }
+
       async function pushAdminStateToServer() {
-        if (!authToken || !currentUser || !isUserStaff(currentUser)) return;
+        if (!authToken || authToken === 'STATIC_LOCAL_SESSION' || !currentUser || !isUserStaff(currentUser) || !stateHydratedAsAdminFull) {
+          return;
+        }
+        if (adminSyncRetryTimer) {
+          clearTimeout(adminSyncRetryTimer);
+          adminSyncRetryTimer = null;
+        }
         if (adminSyncInFlight) {
           adminSyncQueued = true;
           return;
         }
         adminSyncInFlight = true;
+        const deletesSnapshot = snapshotPendingDeletes();
         try {
           const res = await apiFetch('/api/admin/state', {
             method: 'PUT',
-            body: JSON.stringify(state)
+            body: JSON.stringify({
+              ...state,
+              explicitDeletes: true,
+              deletes: deletesSnapshot
+            })
           });
-          if (res && res.state && Array.isArray(res.state.users)) {
-            applyFullAdminState(res.state);
+          clearConfirmedDeletes(deletesSnapshot);
+          if (!adminSyncQueued && !adminSyncTimer) {
+            adminDirtyPending = false;
+            if (stateHydratedAsAdminFull && res && res.state && Array.isArray(res.state.users)) {
+              applyFullAdminState(res.state);
+            }
           }
         } catch (err) {
           console.error('Gagal sinkronisasi state admin:', err);
-          showToast(err.message || 'Gagal menyimpan perubahan ke server.', 'error');
+          const status = Number(err && err.status);
+          if (!status || status >= 500) {
+            adminDirtyPending = true;
+            if (!adminSyncRetryTimer) {
+              adminSyncRetryTimer = setTimeout(() => {
+                adminSyncRetryTimer = null;
+                if (adminDirtyPending && publicBootstrap.backendAvailable && authToken && authToken !== 'STATIC_LOCAL_SESSION') {
+                  pushAdminStateToServer();
+                }
+              }, 3500);
+            }
+          } else {
+            adminDirtyPending = false;
+          }
+          const nowTs = Date.now();
+          if (nowTs - lastSyncOutageToastAt > 8000) {
+            lastSyncOutageToastAt = nowTs;
+            showToast(err.message || 'Gagal menyimpan perubahan ke server. Mencoba ulang otomatis...', 'error');
+          }
         } finally {
           adminSyncInFlight = false;
           if (adminSyncQueued) {
@@ -1089,7 +1219,308 @@
         }
       }
 
-      function saveState() {
+      function flushPendingAdminSyncOnLeave() {
+        if (!adminSyncTimer) return;
+        clearTimeout(adminSyncTimer);
+        adminSyncTimer = null;
+        if (
+          !authToken ||
+          authToken === 'STATIC_LOCAL_SESSION' ||
+          !publicBootstrap.backendAvailable ||
+          !currentUser ||
+          !isUserStaff(currentUser) ||
+          !stateHydratedAsAdminFull
+        ) {
+          return;
+        }
+        try {
+          const bodyStr = JSON.stringify({
+            ...state,
+            explicitDeletes: true,
+            deletes: snapshotPendingDeletes()
+          });
+          fetch(resolveApiUrl('/api/admin/state'), {
+            method: 'PUT',
+            keepalive: bodyStr.length <= 60000,
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${authToken}`
+            },
+            body: bodyStr
+          }).catch(() => {});
+        } catch {}
+      }
+
+      window.addEventListener('pagehide', flushPendingAdminSyncOnLeave);
+      window.addEventListener('beforeunload', () => {
+        if (!isExamActive()) {
+          flushPendingAdminSyncOnLeave();
+        }
+      });
+
+      function computeCloudSyncSignature() {
+        const s = state.settings || {};
+        return JSON.stringify({
+          settings: {
+            schoolName: s.schoolName || '',
+            academicYear: s.academicYear || '',
+            schoolAddress: s.schoolAddress || '',
+            principalName: s.principalName || '',
+            principalNip: s.principalNip || '',
+            coordinatorName: s.coordinatorName || '',
+            globalToken: s.globalToken || '',
+            subjects: Array.isArray(s.subjects) ? s.subjects : [],
+            siteTitle: s.siteTitle || '',
+            showDemoQuickAccess: s.showDemoQuickAccess !== false,
+            kkm: Number(s.kkm) || 75,
+            maxViolations: Number(s.maxViolations) || 3,
+            showScoreToStudent: Boolean(s.showScoreToStudent),
+            showKeyToStudent: Boolean(s.showKeyToStudent)
+          },
+          packages: state.packages || [],
+          questions: state.questions || [],
+          users: (state.users || []).map(u => ({
+            id: u.id,
+            role: u.role,
+            roles: u.roles,
+            username: u.username,
+            name: u.name,
+            nis: u.nis,
+            nisn: u.nisn,
+            pin: u.pin,
+            className: u.className,
+            noAbsen: u.noAbsen,
+            tempatLahir: u.tempatLahir,
+            tanggalLahir: u.tanggalLahir,
+            email: u.email,
+            alamat: u.alamat,
+            noHp: u.noHp,
+            jenisKelamin: u.jenisKelamin,
+            statusSiswa: u.statusSiswa,
+            waliKelas: u.waliKelas,
+            guruBk: u.guruBk,
+            tahunAjaran: u.tahunAjaran,
+            category: u.category,
+            extraTimePct: u.extraTimePct,
+            assignedPackages: u.assignedPackages
+          }))
+        });
+      }
+
+      function isLocalStateFreshUntouchedSeed() {
+        const s = state.settings || {};
+        return (
+          !s.settingsUpdatedAt &&
+          (state.users || []).length <= 5 &&
+          (state.packages || []).length <= 4 &&
+          (state.questions || []).length <= 20 &&
+          String(s.schoolName || '').trim() === 'SMA Negeri 1 Harapan Nusantara' &&
+          String(s.academicYear || '').trim() === '2026/2027'
+        );
+      }
+
+      async function applyCloudPullIntoApp(pulled, { forceOverwrite = false, syncToServer = true } = {}) {
+        if (!pulled || !pulled.hasWorkspace) return false;
+        const seed = createSeedData();
+        const prevSettings = state.settings || {};
+        const pulledSettings = pulled.settings || {};
+        const mergedSettings = {
+          ...seed.settings,
+          ...prevSettings,
+          ...pulledSettings,
+          subjects: Array.isArray(pulledSettings.subjects) && pulledSettings.subjects.length > 0
+            ? pulledSettings.subjects
+            : (Array.isArray(prevSettings.subjects) && prevSettings.subjects.length > 0 ? prevSettings.subjects : seed.settings.subjects),
+          siteIcon: prevSettings.siteIcon || '',
+          faviconUrl: prevSettings.faviconUrl || '',
+          settingsUpdatedAt: new Date(pulled.workspaceUpdatedAtMs || Date.now()).toISOString(),
+          cloudSyncVersion: pulled.syncVersion || prevSettings.cloudSyncVersion || ''
+        };
+
+        let mergedUsers = state.users || [];
+        if (Array.isArray(pulled.users) && (pulled.users.length > 0 || forceOverwrite)) {
+          const prevUserMap = new Map((state.users || []).map(u => [u.id, u]));
+          mergedUsers = pulled.users.map(cu => {
+            const prevU = prevUserMap.get(cu.id);
+            const hasStaff = Array.isArray(cu.roles) ? cu.roles.some(r => r !== 'student') : cu.role !== 'student';
+            return {
+              ...cu,
+              password: prevU && prevU.password ? prevU.password : (!hasStaff ? (cu.pin || cu.nisn || '') : ''),
+              hasPassword: prevU ? prevU.hasPassword : (!hasStaff),
+              passwordIsNisn: !hasStaff,
+              foto: prevU && prevU.foto ? prevU.foto : ''
+            };
+          });
+          if (!mergedUsers.some(u => u.id === 'adm_1') && prevUserMap.has('adm_1')) {
+            mergedUsers.unshift(prevUserMap.get('adm_1'));
+          }
+        }
+
+        const nextPackages = Array.isArray(pulled.packages) && (pulled.packages.length > 0 || forceOverwrite)
+          ? pulled.packages
+          : (state.packages || []);
+        const nextQuestions = Array.isArray(pulled.questions) && (pulled.questions.length > 0 || forceOverwrite)
+          ? pulled.questions
+          : (state.questions || []);
+
+        const prevIds = {
+          users: (state.users || []).map(u => u.id),
+          packages: (state.packages || []).map(p => p.id),
+          questions: (state.questions || []).map(q => q.id)
+        };
+        const nextUserSet = new Set(mergedUsers.map(u => u.id));
+        const nextPkgSet = new Set(nextPackages.map(p => p.id));
+        const nextQSet = new Set(nextQuestions.map(q => q.id));
+        markDeletedIds('users', prevIds.users.filter(id => !nextUserSet.has(id)));
+        markDeletedIds('packages', prevIds.packages.filter(id => !nextPkgSet.has(id)));
+        markDeletedIds('questions', prevIds.questions.filter(id => !nextQSet.has(id)));
+
+        state = {
+          ...state,
+          settings: mergedSettings,
+          users: mergedUsers,
+          packages: nextPackages,
+          questions: nextQuestions
+        };
+        lastCloudSyncSignature = computeCloudSyncSignature();
+        applyBrandingAndFavicon();
+
+        if (syncToServer && publicBootstrap.backendAvailable && authToken && authToken !== 'STATIC_LOCAL_SESSION' && stateHydratedAsAdminFull) {
+          await pushAdminStateToServer();
+        } else if (authToken === 'STATIC_LOCAL_SESSION') {
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+          } catch {}
+        }
+        return true;
+      }
+
+      async function reconcileCloudDatabaseOnAdminReady(triggerSource = 'auto') {
+        if (cloudReconcileInFlight) return;
+        const cloudSnap = uiState.cloudSnapshot;
+        if (
+          !window.__cbtCloud ||
+          !currentUser ||
+          !hasUserRole(currentUser, 'admin') ||
+          !cloudSnap ||
+          !cloudSnap.authReady ||
+          !cloudSnap.user ||
+          !cloudSnap.user.isAdmin
+        ) {
+          return;
+        }
+        if (authToken !== 'STATIC_LOCAL_SESSION' && !stateHydratedAsAdminFull) {
+          return;
+        }
+        const reconcileKey = `${cloudSnap.user.uid}:${cloudSnap.syncVersion || 'init'}:${stateHydratedAsAdminFull ? '1' : '0'}`;
+        if (triggerSource === 'auto' && lastCloudReconcileKey === reconcileKey) {
+          return;
+        }
+        if (triggerSource === 'auto' && cloudSnap.syncVersion && cloudSnap.syncVersion === cloudSnap.lastPushedSyncVersion) {
+          lastCloudReconcileKey = reconcileKey;
+          return;
+        }
+
+        cloudReconcileInFlight = true;
+        try {
+          const pulled = await window.__cbtCloud.pullWorkspaceSnapshot();
+          if (!pulled.hasWorkspace) {
+            await window.__cbtCloud.syncWorkspaceSnapshot({
+              settings: state.settings,
+              packages: state.packages,
+              questions: state.questions,
+              users: state.users
+            });
+            const latestVer = window.__cbtCloud.getSnapshot().syncVersion || '';
+            if (latestVer && state.settings) {
+              state.settings.cloudSyncVersion = latestVer;
+            }
+            lastCloudSyncSignature = computeCloudSyncSignature();
+            lastCloudReconcileKey = `${cloudSnap.user.uid}:${latestVer || 'init'}:${stateHydratedAsAdminFull ? '1' : '0'}`;
+            return;
+          }
+
+          const localUpdatedMs = state.settings?.settingsUpdatedAt
+            ? (Date.parse(state.settings.settingsUpdatedAt) || 0)
+            : 0;
+          const localCloudVer = String(state.settings?.cloudSyncVersion || '');
+          const cloudVersionDiffers = Boolean(pulled.syncVersion && pulled.syncVersion !== localCloudVer);
+          const cloudIsNewer =
+            pulled.workspaceUpdatedAtMs > localUpdatedMs + 2000 ||
+            (cloudVersionDiffers && (!localCloudVer || pulled.workspaceUpdatedAtMs >= localUpdatedMs - 5000));
+          if (isLocalStateFreshUntouchedSeed() || (!adminDirtyPending && cloudIsNewer)) {
+            await applyCloudPullIntoApp(pulled, {
+              forceOverwrite: Array.isArray(pulled.users) && pulled.users.length > 0,
+              syncToServer: true
+            });
+            lastCloudReconcileKey = `${cloudSnap.user.uid}:${pulled.syncVersion || 'init'}:${stateHydratedAsAdminFull ? '1' : '0'}`;
+            showToast('Database Cloud aktif: data terbaru otomatis dimuat ke server ini.', 'success');
+            if (isUserStaff(currentUser) && !uiState.exam && !uiState.pkgPreview) {
+              renderAdminPanel();
+            }
+          } else {
+            const nextSig = computeCloudSyncSignature();
+            if (nextSig !== lastCloudSyncSignature && (localUpdatedMs > pulled.workspaceUpdatedAtMs + 2000 || adminDirtyPending)) {
+              await window.__cbtCloud.syncWorkspaceSnapshot({
+                settings: state.settings,
+                packages: state.packages,
+                questions: state.questions,
+                users: state.users
+              });
+              const latestVer = window.__cbtCloud.getSnapshot().syncVersion || pulled.syncVersion || '';
+              if (latestVer && state.settings) {
+                state.settings.cloudSyncVersion = latestVer;
+              }
+              lastCloudSyncSignature = computeCloudSyncSignature();
+            } else if (pulled.syncVersion && state.settings && !state.settings.cloudSyncVersion) {
+              state.settings.cloudSyncVersion = pulled.syncVersion;
+            }
+            lastCloudReconcileKey = `${cloudSnap.user.uid}:${window.__cbtCloud.getSnapshot().syncVersion || pulled.syncVersion || 'init'}:${stateHydratedAsAdminFull ? '1' : '0'}`;
+          }
+        } catch (err) {
+          console.warn('Cloud reconcile warning:', err);
+        } finally {
+          cloudReconcileInFlight = false;
+        }
+      }
+
+      function scheduleCloudReconcile(triggerSource = 'auto') {
+        if (cloudReconcileTimer) clearTimeout(cloudReconcileTimer);
+        cloudReconcileTimer = setTimeout(() => {
+          cloudReconcileTimer = null;
+          reconcileCloudDatabaseOnAdminReady(triggerSource);
+        }, 350);
+      }
+
+      function scheduleCloudWorkspaceSync(immediate = false) {
+        if (!currentUser) return;
+        const cloudUser = uiState.cloudSnapshot && uiState.cloudSnapshot.user;
+        if ((stateHydratedAsAdminFull || authToken === 'STATIC_LOCAL_SESSION') && hasUserRole(currentUser, 'admin') && cloudUser && cloudUser.isAdmin && window.__cbtCloud) {
+          const nextSig = computeCloudSyncSignature();
+          if (nextSig !== lastCloudSyncSignature) {
+            if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
+            cloudSyncTimer = setTimeout(() => {
+              const latestSig = computeCloudSyncSignature();
+              window.__cbtCloud.syncWorkspaceSnapshot({
+                settings: state.settings,
+                packages: state.packages,
+                questions: state.questions,
+                users: state.users
+              })
+                .then(() => {
+                  lastCloudSyncSignature = latestSig;
+                  const latestVer = window.__cbtCloud.getSnapshot().syncVersion || '';
+                  if (latestVer && state.settings) {
+                    state.settings.cloudSyncVersion = latestVer;
+                  }
+                })
+                .catch((err) => console.warn('Cloud workspace sync warning:', err));
+            }, immediate ? 150 : 900);
+          }
+        }
+      }
+
+      function saveState(immediate = false) {
         if (!authToken || !currentUser) return;
         if (authToken === 'STATIC_LOCAL_SESSION') {
           try {
@@ -1098,22 +1529,29 @@
             console.warn('Simpan state lokal gagal:', err);
           }
         } else if (isUserStaff(currentUser)) {
-          if (adminSyncTimer) clearTimeout(adminSyncTimer);
-          adminSyncTimer = setTimeout(() => {
+          if (!stateHydratedAsAdminFull) {
+            console.warn('Melewati sync admin karena state belum terhidrasi penuh.');
+            return;
+          }
+          adminDirtyPending = true;
+          if (adminSyncRetryTimer) {
+            clearTimeout(adminSyncRetryTimer);
+            adminSyncRetryTimer = null;
+          }
+          if (adminSyncTimer) {
+            clearTimeout(adminSyncTimer);
+            adminSyncTimer = null;
+          }
+          if (immediate) {
             pushAdminStateToServer();
-          }, 120);
+          } else {
+            adminSyncTimer = setTimeout(() => {
+              adminSyncTimer = null;
+              pushAdminStateToServer();
+            }, 80);
+          }
         }
-        const cloudUser = uiState.cloudSnapshot && uiState.cloudSnapshot.user;
-        if (hasUserRole(currentUser, 'admin') && cloudUser && cloudUser.isAdmin && window.__cbtCloud) {
-          if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
-          cloudSyncTimer = setTimeout(() => {
-            window.__cbtCloud.syncWorkspaceSnapshot({
-              settings: state.settings,
-              packages: state.packages,
-              questions: state.questions
-            }).catch((err) => console.warn('Cloud workspace sync warning:', err));
-          }, 900);
-        }
+        scheduleCloudWorkspaceSync(immediate);
       }
 
       const ROLE_PRIORITY = ['admin', 'guru', 'proktor', 'pengawas', 'student'];
@@ -1289,6 +1727,7 @@
           uiState.portalMode = 'student';
           uiState.studentTab = 'exams';
           uiState.mobileSidebarOpen = false;
+          persistAuthSession();
           if (publicBootstrap.backendAvailable && authToken && authToken !== 'STATIC_LOCAL_SESSION') {
             await fetchStudentPortalFromServer();
           }
@@ -1297,6 +1736,7 @@
           if (!isUserStaff(user)) return;
           uiState.portalMode = 'staff';
           uiState.mobileSidebarOpen = false;
+          persistAuthSession();
           if (publicBootstrap.backendAvailable && authToken && authToken !== 'STATIC_LOCAL_SESSION') {
             await fetchAdminStateFromServer();
           }
@@ -1308,6 +1748,10 @@
         const protectedIds = new Set(['adm_1', currentUserId].filter(Boolean));
         const idSet = new Set((Array.isArray(rawIds) ? rawIds : []).filter(id => id && !protectedIds.has(id)));
         if (idSet.size === 0) return 0;
+
+        markDeletedIds('users', Array.from(idSet));
+        markDeletedIds('sessions', state.sessions.filter(s => idSet.has(s.studentId)).map(s => s.id));
+        markDeletedIds('results', state.results.filter(r => idSet.has(r.studentId)).map(r => r.id));
 
         state.users = state.users.filter(u => !idSet.has(u.id));
         state.sessions = state.sessions.filter(s => !idSet.has(s.studentId));
@@ -1482,8 +1926,20 @@
       }
 
       function getNowHHMM() {
-        const d = new Date();
-        return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+        try {
+          const parts = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Asia/Jakarta',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false
+          }).formatToParts(new Date());
+          const hh = parts.find(p => p.type === 'hour')?.value || '00';
+          const mm = parts.find(p => p.type === 'minute')?.value || '00';
+          return `${hh === '24' ? '00' : hh}:${mm}`;
+        } catch {
+          const d = new Date();
+          return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+        }
       }
 
       function isScheduleOpen(pkg) {
@@ -1626,7 +2082,7 @@
         root.onclick = null;
       }
 
-      function showConfirmModal({ title, message, confirmLabel = 'Ya, Lanjutkan', confirmTone = 'danger', onConfirm }) {
+      function showConfirmModal({ title, message, confirmLabel = 'Ya, Lanjutkan', confirmTone = 'danger', onConfirm, onCancel }) {
         const btnCls = confirmTone === 'danger'
           ? 'bg-rose-600 hover:bg-rose-700 text-white'
           : 'bg-indigo-600 hover:bg-indigo-700 text-white';
@@ -1650,7 +2106,10 @@
             </div>
           </div>
         `, 'max-w-md');
-        document.getElementById('modal-cancel-btn').onclick = closeModal;
+        document.getElementById('modal-cancel-btn').onclick = () => {
+          closeModal();
+          if (typeof onCancel === 'function') onCancel();
+        };
         document.getElementById('modal-confirm-btn').onclick = () => {
           closeModal();
           if (typeof onConfirm === 'function') onConfirm();
@@ -1683,8 +2142,8 @@
         if (mode === 'CUSTOM') {
           const clsList = Array.isArray(pkg.targetClasses) ? pkg.targetClasses : [];
           const stuList = Array.isArray(pkg.targetStudentIds) ? pkg.targetStudentIds : [];
-          const stuCls = String(stu.className || '').trim().toLowerCase();
-          const matchCls = clsList.some(c => String(c || '').trim().toLowerCase() === stuCls);
+          const stuCls = String(stu.className || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          const matchCls = clsList.some(c => String(c || '').replace(/\s+/g, ' ').trim().toLowerCase() === stuCls);
           const matchStu = stuList.includes(stu.id);
           return matchCls || matchStu;
         }
@@ -1696,8 +2155,8 @@
         const hasCls = Array.isArray(q.targetClasses) && q.targetClasses.length > 0;
         const hasStu = Array.isArray(q.targetStudentIds) && q.targetStudentIds.length > 0;
         if (!hasCls && !hasStu) return true;
-        const stuCls = String(stu.className || '').trim().toLowerCase();
-        const matchCls = hasCls && q.targetClasses.some(c => String(c || '').trim().toLowerCase() === stuCls);
+        const stuCls = String(stu.className || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const matchCls = hasCls && q.targetClasses.some(c => String(c || '').replace(/\s+/g, ' ').trim().toLowerCase() === stuCls);
         const matchStu = hasStu && q.targetStudentIds.includes(stu.id);
         return matchCls || matchStu;
       }
@@ -1833,9 +2292,62 @@
         applyBrandingAndFavicon();
       }
 
-      async function fetchPublicBootstrap() {
+      function attachOnlineReconnectListener() {
+        if (onlineListenerAttached) return;
+        onlineListenerAttached = true;
+        window.addEventListener('online', async () => {
+          if (!publicBootstrap.backendAvailable) {
+            await fetchPublicBootstrap();
+            if (publicBootstrap.backendAvailable && !getCurrentUser()) {
+              await restoreSessionFromStorage();
+              renderApp();
+            }
+          }
+        });
+      }
+
+      async function probeBootstrapEndpoint(targetUrl) {
+        const res = await fetch(targetUrl, { method: 'GET', cache: 'no-store' });
+        const text = await res.text();
+        let data = null;
         try {
-          const data = await apiFetch('/api/public/bootstrap');
+          data = text ? JSON.parse(text) : null;
+        } catch {
+          data = null;
+        }
+        if (!res.ok || !data || typeof data !== 'object' || !('settings' in data || 'adminSetupRequired' in data)) {
+          throw new Error(`Endpoint server tidak valid (${res.status})`);
+        }
+        return data;
+      }
+
+      let backendReconnectTimer = null;
+      function scheduleBackendReconnectProbe() {
+        if (backendReconnectTimer || publicBootstrap.backendAvailable) return;
+        backendReconnectTimer = setInterval(async () => {
+          if (publicBootstrap.backendAvailable) {
+            clearInterval(backendReconnectTimer);
+            backendReconnectTimer = null;
+            return;
+          }
+          try {
+            await fetchPublicBootstrap();
+            if (publicBootstrap.backendAvailable) {
+              clearInterval(backendReconnectTimer);
+              backendReconnectTimer = null;
+              if (!getCurrentUser()) {
+                await restoreSessionFromStorage();
+                renderApp();
+              } else if (authToken === 'STATIC_LOCAL_SESSION') {
+                showToast('Server database kembali terhubung. Silakan keluar lalu masuk ulang agar tersinkron ke server.', 'info', 6000);
+              }
+            }
+          } catch {}
+        }, 5000);
+      }
+
+      async function fetchPublicBootstrap() {
+        const applyBootstrapData = (data) => {
           if (data && data.settings) {
             state.settings = { ...state.settings, ...data.settings };
           }
@@ -1845,27 +2357,72 @@
             demoStudents: Array.isArray(data?.demoStudents) ? data.demoStudents : []
           };
           applyBrandingAndFavicon();
-        } catch (err) {
-          console.warn('Mode hosting statis aktif (tanpa backend Express lokal):', err?.message || err);
+        };
+
+        try {
+          const data = await probeBootstrapEndpoint(resolveApiUrl('/api/public/bootstrap'));
+          applyBootstrapData(data);
+          return;
+        } catch (primaryErr) {
+          let customBase = '';
+          try {
+            customBase = (localStorage.getItem('cbt_api_base') || '').trim().replace(/\/+$/, '');
+          } catch {}
+          const host = String(window.location.hostname || '').toLowerCase();
+          const canAutoFallbackToFullstack =
+            !customBase &&
+            FULLSTACK_APP_URL &&
+            window.location.origin !== FULLSTACK_APP_URL &&
+            host !== 'localhost' &&
+            host !== '127.0.0.1';
+          if (canAutoFallbackToFullstack) {
+            try {
+              const fallbackData = await probeBootstrapEndpoint(FULLSTACK_APP_URL + '/api/public/bootstrap');
+              detectedApiBase = FULLSTACK_APP_URL;
+              applyBootstrapData(fallbackData);
+              return;
+            } catch {}
+          }
+          console.warn('Mode hosting statis aktif (tanpa backend Express lokal):', primaryErr?.message || primaryErr);
           enableStaticHostFallback();
+          attachOnlineReconnectListener();
+          scheduleBackendReconnectProbe();
         }
       }
 
       async function fetchAdminStateFromServer() {
         if (!publicBootstrap.backendAvailable || authToken === 'STATIC_LOCAL_SESSION') return;
-        const data = await apiFetch('/api/admin/state');
+        const data = await apiFetch('/api/admin/state?force=1');
         if (data && Array.isArray(data.users)) {
           applyFullAdminState(data);
           applyBrandingAndFavicon();
+          if (typeof scheduleCloudReconcile === 'function') {
+            scheduleCloudReconcile('auto');
+          }
         }
       }
 
-      async function fetchStudentPortalFromServer() {
-        if (!publicBootstrap.backendAvailable || authToken === 'STATIC_LOCAL_SESSION') return;
-        const data = await apiFetch('/api/student/portal');
+      async function fetchStudentPortalFromServer(useDelta = false) {
+        if (!publicBootstrap.backendAvailable || authToken === 'STATIC_LOCAL_SESSION') return false;
+        const qsParam = useDelta && lastKnownServerVersion
+          ? `?sinceVersion=${encodeURIComponent(lastKnownServerVersion)}`
+          : '?force=1';
+        const data = await apiFetch('/api/student/portal' + qsParam);
+        if (!data || data.unchanged) return false;
         if (data && data.me) {
+          const prevSig = JSON.stringify({
+            settings: state.settings,
+            packages: state.packages,
+            sessions: state.sessions,
+            results: state.results,
+            questions: state.questions,
+            broadcasts: state.broadcasts
+          });
+          stateHydratedAsAdminFull = false;
+          clearPendingStateDeletes();
           currentUser = data.me;
           currentUserId = data.me.id;
+          if (data.version) lastKnownServerVersion = String(data.version);
           state.settings = { ...state.settings, ...data.settings };
           state.users = [data.me];
           state.packages = Array.isArray(data.packages) ? data.packages : [];
@@ -1875,7 +2432,75 @@
           const revMap = data.reviewQuestionsByPackage || {};
           state.questions = Object.values(revMap).flat();
           applyBrandingAndFavicon();
+          const nextSig = JSON.stringify({
+            settings: state.settings,
+            packages: state.packages,
+            sessions: state.sessions,
+            results: state.results,
+            questions: state.questions,
+            broadcasts: state.broadcasts
+          });
+          return nextSig !== prevSig;
         }
+        return false;
+      }
+
+      function isAdminInlineInputFocused() {
+        const el = document.activeElement;
+        if (!el) return false;
+        const mainEl = document.getElementById('admin-main-content');
+        if (!mainEl || !mainEl.contains(el)) return false;
+        const tag = String(el.tagName || '').toUpperCase();
+        return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+      }
+
+      async function pollAdminContinuousFromServer(includeAllTabs = true) {
+        if (
+          !publicBootstrap.backendAvailable ||
+          authToken === 'STATIC_LOCAL_SESSION' ||
+          !stateHydratedAsAdminFull ||
+          uiState.portalMode === 'student'
+        ) {
+          return false;
+        }
+        if (adminDirtyPending && !adminSyncInFlight && !adminSyncTimer) {
+          await pushAdminStateToServer();
+        }
+        if (adminSyncInFlight || adminSyncTimer || adminSyncQueued || adminDirtyPending) {
+          return false;
+        }
+        const qsParam = lastKnownServerVersion
+          ? `?sinceVersion=${encodeURIComponent(lastKnownServerVersion)}`
+          : '?force=1';
+        const data = await apiFetch('/api/admin/state' + qsParam);
+        if (!data || data.unchanged) return false;
+        if (
+          !Array.isArray(data.users) ||
+          !stateHydratedAsAdminFull ||
+          adminSyncInFlight ||
+          adminSyncTimer ||
+          adminSyncQueued ||
+          adminDirtyPending ||
+          uiState.portalMode === 'student'
+        ) {
+          return false;
+        }
+        const modalRoot = document.getElementById('modal-root');
+        const modalOpen = Boolean(modalRoot && !modalRoot.classList.contains('hidden'));
+        const editingInline = isAdminInlineInputFocused();
+
+        if (!modalOpen && !editingInline && includeAllTabs) {
+          applyFullAdminState(data);
+          applyBrandingAndFavicon();
+          return 'full';
+        }
+
+        // Jika staf sedang mengetik di form/modal atau live preview terbuka, perbarui sesi/hasil/broadcast
+        // secara aman dan biarkan lastKnownServerVersion agar pembaruan penuh masuk di siklus berikutnya.
+        state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
+        state.results = Array.isArray(data.results) ? data.results : [];
+        state.broadcasts = Array.isArray(data.broadcasts) ? data.broadcasts : [];
+        return 'live';
       }
 
       function checkAndOfferLocalStorageMigration() {
@@ -1896,9 +2521,12 @@
           }
           showConfirmModal({
             title: 'Migrasikan Data Lokal ke Database Server?',
-            message: `Ditemukan ${extraStudents.length} data siswa dan ${extraPkgs.length} paket tambahan dari penyimpanan browser sebelumnya. Migrasikan ke server & aktifkan akun siswa menjadi NIS / NISN sekarang?`,
-            confirmLabel: 'Ya, Migrasikan & Aktifkan NIS/NISN',
+            message: `Ditemukan ${extraStudents.length} data siswa dan ${extraPkgs.length} paket tambahan dari penyimpanan browser sebelumnya. Tambahkan ke server (tanpa menimpa data yang sudah diubah) sekarang?`,
+            confirmLabel: 'Ya, Tambahkan Data Baru ke Server',
             confirmTone: 'primary',
+            onCancel: () => {
+              localStorage.setItem('cbt_migrated_to_server_v1', 'declined_by_admin');
+            },
             onConfirm: async () => {
               try {
                 const resp = await apiFetch('/api/admin/import-local-backup', {
@@ -1907,7 +2535,7 @@
                 });
                 if (resp && resp.state && Array.isArray(resp.state.users)) applyFullAdminState(resp.state);
                 localStorage.setItem('cbt_migrated_to_server_v1', 'done');
-                showToast(`Migrasi berhasil: ${resp.mergedStudents} siswa diaktifkan (NIS/NISN), ${resp.mergedPackages} paket & ${resp.mergedQuestions} soal disinkronkan.`, 'success', 6000);
+                showToast(`Migrasi selesai: ${resp.mergedStudents} siswa, ${resp.mergedPackages} paket & ${resp.mergedQuestions} soal baru ditambahkan.`, 'success', 6000);
                 renderApp();
               } catch (err) {
                 showToast(err.message || 'Gagal migrasi data lokal.', 'error');
@@ -1987,6 +2615,7 @@
             uiState.portalMode = 'auto';
             uiState.mobileSidebarOpen = false;
             uiState.adminTab = 'dashboard';
+            persistAuthSession();
             await fetchAdminStateFromServer();
             showToast(`Sandi admin berhasil diaktifkan! Selamat datang, ${data.user.name}.`, 'success');
             renderApp();
@@ -2084,6 +2713,7 @@
           uiState.mobileSidebarOpen = false;
           uiState.adminTab = 'dashboard';
           uiState.studentTab = 'exams';
+          persistAuthSession();
 
           if (isUserStaff(data.user)) {
             await fetchAdminStateFromServer();
@@ -2140,6 +2770,7 @@
           uiState.portalMode = 'auto';
           uiState.mobileSidebarOpen = false;
           uiState.studentTab = 'exams';
+          persistAuthSession();
           await fetchStudentPortalFromServer();
           showToast(`Masuk sebagai ${data.user.name} (NIS ${data.user.nis})`, 'success');
           renderApp();
@@ -2161,12 +2792,22 @@
         if (adminSyncTimer) {
           clearTimeout(adminSyncTimer);
           adminSyncTimer = null;
-          if (currentUser && isUserStaff(currentUser) && authToken && authToken !== 'STATIC_LOCAL_SESSION' && publicBootstrap.backendAvailable) {
+          if (currentUser && isUserStaff(currentUser) && authToken && authToken !== 'STATIC_LOCAL_SESSION' && publicBootstrap.backendAvailable && stateHydratedAsAdminFull) {
             await pushAdminStateToServer();
           }
         }
+        stateHydratedAsAdminFull = false;
+        adminDirtyPending = false;
+        lastKnownServerVersion = '';
+        if (adminSyncRetryTimer) {
+          clearTimeout(adminSyncRetryTimer);
+          adminSyncRetryTimer = null;
+        }
+        clearPendingStateDeletes();
+        lastCloudSyncSignature = '';
         const tokenToRevoke = authToken;
         authToken = null;
+        clearPersistedAuthSession();
         currentUser = null;
         currentUserId = null;
         uiState.portalMode = 'auto';
@@ -2550,61 +3191,88 @@
         }
       }
 
-      function startLiveSyncPolling() {
-        if (liveSyncInterval) clearInterval(liveSyncInterval);
-        liveSyncInterval = setInterval(async () => {
-          try {
-            const user = getCurrentUser();
-            if (!user || !authToken || authToken === 'STATIC_LOCAL_SESSION' || !publicBootstrap.backendAvailable) return;
-            const inStudentMode = hasUserRole(user, 'student') && (!isUserStaff(user) || uiState.portalMode === 'student' || isExamActive());
-            if (inStudentMode) {
-              if (isExamActive()) {
-                await upsertActiveSession();
-              } else {
-                const prevSessions = JSON.stringify(state.sessions);
-                const prevPackages = JSON.stringify(state.packages);
-                await fetchStudentPortalFromServer();
-                checkIncomingBroadcasts(user);
-                const modalRoot = document.getElementById('modal-root');
-                if (
-                  modalRoot &&
-                  modalRoot.classList.contains('hidden') &&
-                  (JSON.stringify(state.sessions) !== prevSessions || JSON.stringify(state.packages) !== prevPackages)
-                ) {
-                  renderStudentPortal();
-                }
-              }
-            } else if (isUserStaff(user) && !adminSyncInFlight && !adminSyncTimer) {
-              if (uiState.adminTab === 'monitoring' || uiState.adminTab === 'dashboard') {
-                const modalRoot = document.getElementById('modal-root');
-                if (modalRoot && modalRoot.classList.contains('hidden')) {
-                  await fetchAdminStateFromServer();
-                  renderAdminContentOnly();
-                } else if (
-                  modalRoot &&
-                  !modalRoot.classList.contains('hidden') &&
-                  uiState.monitoringLivePreview &&
-                  document.getElementById('mon-pv-question-detail')
-                ) {
-                  const prevSnap = JSON.stringify(state.sessions) + JSON.stringify(state.results);
-                  const scrollEl = modalRoot.querySelector('.overflow-y-auto.flex-1');
-                  const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
-                  await fetchAdminStateFromServer();
-                  if (
-                    uiState.monitoringLivePreview &&
-                    document.getElementById('mon-pv-question-detail') &&
-                    (JSON.stringify(state.sessions) + JSON.stringify(state.results)) !== prevSnap
-                  ) {
-                    const lp = uiState.monitoringLivePreview;
-                    openStudentProgressPreviewModal(lp.studentId, lp.packageId, lp.questionIdx);
-                    const nextScrollEl = document.getElementById('modal-root')?.querySelector('.overflow-y-auto.flex-1');
-                    if (nextScrollEl) nextScrollEl.scrollTop = prevScroll;
-                  }
-                }
+      async function runImmediateLiveSyncCycle() {
+        if (liveSyncInFlight) return;
+        liveSyncInFlight = true;
+        try {
+          const user = getCurrentUser();
+          if (!user || !authToken || authToken === 'STATIC_LOCAL_SESSION' || !publicBootstrap.backendAvailable) return;
+          const inStudentMode = hasUserRole(user, 'student') && (!isUserStaff(user) || uiState.portalMode === 'student' || isExamActive());
+          if (inStudentMode) {
+            if (isExamActive()) {
+              await upsertActiveSession();
+            } else {
+              const changed = await fetchStudentPortalFromServer(true);
+              checkIncomingBroadcasts(user);
+              const modalRoot = document.getElementById('modal-root');
+              if (changed && modalRoot && modalRoot.classList.contains('hidden')) {
+                const prevScrollY = window.scrollY;
+                renderStudentPortal();
+                window.scrollTo(0, prevScrollY);
               }
             }
-          } catch {}
-        }, 3000);
+          } else if (isUserStaff(user) && stateHydratedAsAdminFull) {
+            const modalRoot = document.getElementById('modal-root');
+            if (modalRoot && modalRoot.classList.contains('hidden')) {
+              const syncKind = await pollAdminContinuousFromServer(true);
+              if (syncKind === 'full') {
+                const prevScrollY = window.scrollY;
+                renderAdminContentOnly();
+                window.scrollTo(0, prevScrollY);
+              } else if (syncKind === 'live' && (uiState.adminTab === 'monitoring' || uiState.adminTab === 'dashboard') && !isAdminInlineInputFocused()) {
+                const prevScrollY = window.scrollY;
+                renderAdminContentOnly();
+                window.scrollTo(0, prevScrollY);
+              }
+            } else if (
+              modalRoot &&
+              !modalRoot.classList.contains('hidden') &&
+              uiState.monitoringLivePreview &&
+              document.getElementById('mon-pv-question-detail')
+            ) {
+              const prevSnap = JSON.stringify(state.sessions) + JSON.stringify(state.results);
+              const scrollEl = modalRoot.querySelector('.overflow-y-auto.flex-1');
+              const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
+              const updated = await pollAdminContinuousFromServer(false);
+              if (
+                updated &&
+                uiState.monitoringLivePreview &&
+                document.getElementById('mon-pv-question-detail') &&
+                (JSON.stringify(state.sessions) + JSON.stringify(state.results)) !== prevSnap
+              ) {
+                const lp = uiState.monitoringLivePreview;
+                openStudentProgressPreviewModal(lp.studentId, lp.packageId, lp.questionIdx);
+                const nextScrollEl = document.getElementById('modal-root')?.querySelector('.overflow-y-auto.flex-1');
+                if (nextScrollEl) nextScrollEl.scrollTop = prevScroll;
+              }
+            }
+          }
+        } catch {}
+        finally {
+          liveSyncInFlight = false;
+        }
+      }
+
+      function startLiveSyncPolling() {
+        if (liveSyncInterval) clearInterval(liveSyncInterval);
+        liveSyncInterval = setInterval(runImmediateLiveSyncCycle, 2000);
+        if (!window.__cbtContinuousSyncHooks) {
+          window.__cbtContinuousSyncHooks = true;
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+              runImmediateLiveSyncCycle();
+            }
+          });
+          window.addEventListener('focus', () => {
+            runImmediateLiveSyncCycle();
+          });
+          window.addEventListener('online', () => {
+            if (adminDirtyPending && publicBootstrap.backendAvailable && authToken && authToken !== 'STATIC_LOCAL_SESSION') {
+              pushAdminStateToServer();
+            }
+            runImmediateLiveSyncCycle();
+          });
+        }
       }
 
       // =========================================================================
@@ -2906,7 +3574,7 @@
                                 <i class="fa-solid fa-clock"></i>
                               </span>
                               <div class="min-w-0">
-                                <div class="text-xs font-bold text-slate-800 truncate">Remedial (+25%)</div>
+                                <div class="text-xs font-bold text-slate-800 truncate">Siswa Remedial</div>
                                 <div class="text-[11px] text-slate-500 truncate">${esc(stuRemedial.name.split(' ')[0])} · NIS ${esc(stuRemedial.nis)}</div>
                               </div>
                             </button>` : ''}
@@ -3089,10 +3757,6 @@
                     <i class="fa-solid fa-clock text-indigo-600"></i>
                     <span class="tabular-nums">${getNowHHMM()} WIB</span>
                   </span>
-                  <span class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-2xl text-xs font-extrabold border ${getCategoryBadgeClass(user.category)} icon-3d-badge">
-                    <i class="fa-solid fa-user-check"></i>
-                    <span>${esc(user.category)}</span>
-                  </span>
                 </div>
               </header>
 
@@ -3106,7 +3770,7 @@
                       <div class="flex items-center gap-3.5">
                         ${renderStudentAvatar(user, 'w-14 h-14 text-base ring-2 ring-white/40')}
                         <div>
-                          <div class="text-xs font-semibold text-indigo-100">Peserta Asesmen Adaptif</div>
+                          <div class="text-xs font-semibold text-indigo-100">Peserta Asesmen CBT</div>
                           <h2 class="text-xl sm:text-2xl font-extrabold tracking-tight">${esc(user.name)}</h2>
                           <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-indigo-100 tabular-nums mt-1">
                             <span>NIS: ${esc(user.nis)}</span>
@@ -3114,13 +3778,10 @@
                             <span>NISN: ${esc(user.nisn)}</span>
                             <span>·</span>
                             <span>${esc(user.className)}</span>
+                            <span>·</span>
+                            <span>TA ${esc(state.settings.academicYear)}</span>
                           </div>
                         </div>
-                      </div>
-                      <div class="bg-white/18 backdrop-blur-md border border-white/25 rounded-2xl px-4 py-3 shrink-0">
-                        <div class="text-[11px] font-bold text-indigo-100">Akomodasi Waktu</div>
-                        <div class="text-2xl font-extrabold tabular-nums">${user.extraTimePct > 0 ? `+${user.extraTimePct}%` : 'Standar'}</div>
-                        <div class="text-[11px] text-indigo-100">${user.extraTimePct > 0 ? 'Otomatis ditambahkan' : 'Durasi dasar paket'}</div>
                       </div>
                     </div>
                   </div>
@@ -3291,10 +3952,9 @@
 
                       <div class="mt-4 pt-4 border-t border-slate-100 grid grid-cols-2 gap-3 text-xs">
                         <div class="p-3 rounded-2xl bg-indigo-50/70 border border-indigo-100">
-                          <div class="text-indigo-700 font-semibold">Durasi Adaptif</div>
+                          <div class="text-indigo-700 font-semibold">Durasi Ujian</div>
                           <div class="font-extrabold text-slate-900 tabular-nums mt-0.5">
                             ${effectiveMin} Menit
-                            ${user.extraTimePct > 0 ? `<span class="text-emerald-600 font-bold">(${pkg.duration} + ${user.extraTimePct}%)</span>` : ''}
                           </div>
                         </div>
                         <div class="p-3 rounded-2xl bg-cyan-50/70 border border-cyan-100">
@@ -3475,8 +4135,8 @@
               <div class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-teal-100 text-teal-800 font-bold text-[11px]"><i class="fa-solid fa-book"></i> ${esc(getPackageSubject(pkg))}</div>
               <div class="font-bold text-sm text-indigo-950">${esc(pkg.title)}</div>
               <div class="grid grid-cols-2 gap-2 tabular-nums pt-1">
-                <div><span class="text-slate-500">Durasi Dasar:</span> <strong>${pkg.duration} menit</strong></div>
-                <div><span class="text-slate-500">Akomodasi Anda:</span> <strong>+${user.extraTimePct}% (${effectiveMin} mnt)</strong></div>
+                <div><span class="text-slate-500">Durasi Ujian:</span> <strong>${effectiveMin} menit</strong></div>
+                <div><span class="text-slate-500">Jadwal Aktif:</span> <strong>${esc(pkg.startTime)}–${esc(pkg.endTime)} WIB</strong></div>
                 <div><span class="text-slate-500">Jumlah Soal:</span> <strong>${qCount} butir</strong></div>
                 <div><span class="text-slate-500">Batas Pelanggaran:</span> <strong>${state.settings.maxViolations} kali</strong></div>
               </div>
@@ -3633,13 +4293,90 @@
           lastSavedAt: (sess && sess.lastSavedAt) || new Date().toISOString(),
           locked: Boolean(sess && sess.status === 'Terkunci'),
           submitting: false,
-          autoSubmitFailed: null
+          autoSubmitFailed: null,
+          tenMinNotified: false
         };
 
         requestSafeFullscreen();
         startExamTimer();
         upsertActiveSession();
         renderApp();
+        checkExamTimeWarningNotification();
+      }
+
+      function playSoftTimeWarningTone() {
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtx) return;
+          const ctx = new AudioCtx();
+          const now = ctx.currentTime;
+          [784, 987.77].forEach((freq, idx) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freq, now + idx * 0.18);
+            gain.gain.setValueAtTime(0.001, now + idx * 0.18);
+            gain.gain.exponentialRampToValueAtTime(0.07, now + idx * 0.18 + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.18 + 0.16);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now + idx * 0.18);
+            osc.stop(now + idx * 0.18 + 0.17);
+          });
+          setTimeout(() => { try { ctx.close(); } catch {} }, 800);
+        } catch {}
+      }
+
+      function checkExamTimeWarningNotification() {
+        const ex = uiState.exam;
+        if (!ex || ex.locked || ex.submitting) return;
+        const rem = Number(ex.remainingSeconds) || 0;
+        const isUnderTenMin = rem > 0 && rem < 600;
+        const isCritical = rem > 0 && rem <= 300;
+        const timerEl = document.getElementById('exam-timer-display');
+        if (timerEl) {
+          timerEl.textContent = formatTimer(rem);
+          timerEl.classList.remove('bg-slate-900', 'bg-amber-500', 'bg-rose-600', 'text-slate-950', 'text-white', 'timer-critical');
+          if (isCritical) {
+            timerEl.classList.add('bg-rose-600', 'text-white', 'timer-critical');
+          } else if (isUnderTenMin) {
+            timerEl.classList.add('bg-amber-500', 'text-slate-950');
+          } else {
+            timerEl.classList.add('bg-slate-900', 'text-white');
+          }
+        }
+        const warnBanner = document.getElementById('exam-time-warning-banner');
+        const warnBox = document.getElementById('exam-time-warning-box');
+        const warnIcon = document.getElementById('exam-time-warning-icon');
+        const warnClockWrap = document.getElementById('exam-time-warning-clock-wrap');
+        const warnClock = document.getElementById('exam-time-warning-clock');
+        if (warnClock) warnClock.textContent = formatTimer(rem);
+        if (warnBanner) warnBanner.classList.toggle('hidden', !isUnderTenMin);
+        if (warnBox) {
+          warnBox.classList.toggle('bg-rose-50', isCritical);
+          warnBox.classList.toggle('border-rose-300', isCritical);
+          warnBox.classList.toggle('text-rose-900', isCritical);
+          warnBox.classList.toggle('bg-amber-50', !isCritical);
+          warnBox.classList.toggle('border-amber-300', !isCritical);
+          warnBox.classList.toggle('text-amber-950', !isCritical);
+        }
+        if (warnIcon) {
+          warnIcon.classList.toggle('bg-rose-600', isCritical);
+          warnIcon.classList.toggle('text-white', isCritical);
+          warnIcon.classList.toggle('bg-amber-500', !isCritical);
+          warnIcon.classList.toggle('text-slate-950', !isCritical);
+        }
+        if (warnClockWrap) {
+          warnClockWrap.classList.toggle('bg-rose-600', isCritical);
+          warnClockWrap.classList.toggle('text-white', isCritical);
+          warnClockWrap.classList.toggle('bg-amber-500', !isCritical);
+          warnClockWrap.classList.toggle('text-slate-950', !isCritical);
+        }
+        if (isUnderTenMin && !ex.tenMinNotified) {
+          ex.tenMinNotified = true;
+          showToast('Peringatan Waktu: Sisa waktu pengerjaan ujian kurang dari 10 menit lagi! Segera periksa dan selesaikan jawaban Anda.', 'warning', 8000);
+          playSoftTimeWarningTone();
+        }
       }
 
       function stopExamTimers() {
@@ -3654,14 +4391,7 @@
         examTimerInterval = setInterval(() => {
           if (!isExamActive() || uiState.exam.locked || uiState.exam.submitting) return;
           uiState.exam.remainingSeconds -= 1;
-          const timerEl = document.getElementById('exam-timer-display');
-          if (timerEl) {
-            timerEl.textContent = formatTimer(uiState.exam.remainingSeconds);
-            if (uiState.exam.remainingSeconds <= 300) {
-              timerEl.classList.add('bg-rose-600', 'text-white', 'timer-critical');
-              timerEl.classList.remove('bg-slate-900', 'text-white');
-            }
-          }
+          checkExamTimeWarningNotification();
           if (uiState.exam.remainingSeconds % 5 === 0) {
             upsertActiveSession('Sedang Ujian');
           }
@@ -3820,6 +4550,7 @@
         }
         const maxV = state.settings.maxViolations;
         const isCritical = ex.remainingSeconds <= 300;
+        const isUnderTenMin = ex.remainingSeconds > 0 && ex.remainingSeconds < 600;
 
         let answeredCount = 0;
         let doubtfulCount = 0;
@@ -3849,7 +4580,7 @@
                     <span id="exam-violation-counter" class="${ex.violations > 0 ? 'text-rose-600' : 'text-slate-900'}">${ex.violations}/${maxV}</span>
                   </div>
 
-                  <div id="exam-timer-display" class="px-3.5 py-2 rounded-xl font-mono text-sm font-extrabold tabular-nums flex items-center gap-2 ${isCritical ? 'bg-rose-600 text-white timer-critical' : 'bg-slate-900 text-white'}">
+                  <div id="exam-timer-display" class="px-3.5 py-2 rounded-xl font-mono text-sm font-extrabold tabular-nums flex items-center gap-2 ${isCritical ? 'bg-rose-600 text-white timer-critical' : (isUnderTenMin ? 'bg-amber-500 text-slate-950' : 'bg-slate-900 text-white')}">
                     ${formatTimer(ex.remainingSeconds)}
                   </div>
 
@@ -3892,6 +4623,22 @@
                   </div>
                 </div>
               ` : ''}
+              <div id="exam-time-warning-banner" class="${isUnderTenMin ? '' : 'hidden'} max-w-7xl w-full mx-auto px-4 sm:px-6 pt-4">
+                <div id="exam-time-warning-box" class="p-3.5 rounded-2xl ${isCritical ? 'bg-rose-50 border-rose-300 text-rose-900' : 'bg-amber-50 border-amber-300 text-amber-950'} border flex flex-wrap items-center justify-between gap-3 text-xs shadow-sm">
+                  <div class="flex items-center gap-3 font-bold">
+                    <span id="exam-time-warning-icon" class="w-8 h-8 rounded-xl ${isCritical ? 'bg-rose-600 text-white' : 'bg-amber-500 text-slate-950'} flex items-center justify-center shrink-0">
+                      <i class="fa-solid fa-hourglass-half"></i>
+                    </span>
+                    <div>
+                      <div>Perhatian: Waktu ujian Anda tersisa kurang dari 10 menit lagi!</div>
+                      <div class="font-normal opacity-90 mt-0.5">Segera periksa kembali seluruh jawaban sebelum waktu habis dan ujian dikumpulkan otomatis.</div>
+                    </div>
+                  </div>
+                  <div id="exam-time-warning-clock-wrap" class="px-3 py-1.5 rounded-xl font-mono text-xs sm:text-sm font-extrabold tabular-nums ${isCritical ? 'bg-rose-600 text-white' : 'bg-amber-500 text-slate-950'}">
+                    Sisa: <span id="exam-time-warning-clock">${formatTimer(ex.remainingSeconds)}</span>
+                  </div>
+                </div>
+              </div>
               <!-- Main Split Layout: Soal (Kiri) + Navigasi Nomor (Kanan) -->
               <main class="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 <!-- Question Stage -->
@@ -4478,7 +5225,7 @@
       function renderAdminDashboard(container) {
         const students = state.users.filter(u => hasUserRole(u, 'student'));
         const totalStudents = students.length;
-        const accomStudents = students.filter(s => Number(s.extraTimePct || 0) > 0).length;
+        const activeStudentsCount = students.filter(s => (s.statusSiswa || 'Aktif').toLowerCase() === 'aktif').length;
         const totalPackages = state.packages.length;
         const pkgReadiness = state.packages.map(p => ({ pkg: p, info: getPackageReadinessInfo(p) }));
         const readyPackages = pkgReadiness.filter(x => x.info.isReady);
@@ -4660,7 +5407,7 @@
                       </div>
                       <div>
                         <div class="font-display font-extrabold text-base leading-tight">Peserta Ujian</div>
-                        <div class="text-xs text-indigo-100 mt-0.5">${accomStudents} siswa akomodasi waktu</div>
+                        <div class="text-xs text-indigo-100 mt-0.5">${activeStudentsCount} siswa berstatus aktif</div>
                       </div>
                     </div>
                     <span class="px-2.5 py-1 rounded-xl bg-amber-300 text-slate-900 text-xs font-extrabold shadow-sm tabular-nums">KKM ${state.settings.kkm}</span>
@@ -4858,140 +5605,164 @@
             u.nis.toLowerCase().includes(q) ||
             u.nisn.toLowerCase().includes(q) ||
             u.className.toLowerCase().includes(q);
-          const matchCat = uiState.mappingCategory === 'ALL' || u.category === uiState.mappingCategory;
           const matchCls = uiState.mappingClass === 'ALL' || u.className === uiState.mappingClass;
-          return matchSearch && matchCat && matchCls;
+          return matchSearch && matchCls;
         });
 
         const allFilteredSelected = students.length > 0 && students.every(s => uiState.mappingSelectedIds.includes(s.id));
+        const unlaunchedPkgs = state.packages.filter(p => p.launched === false);
+        const emptyQuestionPkgs = state.packages.filter(p => state.questions.filter(q => q.packageId === p.id).length === 0);
 
         container.innerHTML = `
-          <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <!-- Tabel Multi-Select Siswa -->
-            <section class="lg:col-span-7 bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
-              <div class="p-5 border-b border-slate-100 space-y-3">
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <h2 class="text-base font-extrabold text-slate-900">Pilih Peserta Ujian (${uiState.mappingSelectedIds.length} dipilih)</h2>
-                  <button type="button" id="map-clear-sel" class="text-xs font-semibold text-slate-500 hover:text-slate-800">Bersihkan Pilihan</button>
-                </div>
-                <div class="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
-                  <input id="map-search-input" type="text" value="${esc(uiState.mappingSearch)}" placeholder="Cari Nama / NIS / NISN..." class="sm:col-span-2 px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30" />
-                  <select id="map-class-filter" class="px-3 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
-                    <option value="ALL" ${uiState.mappingClass === 'ALL' ? 'selected' : ''}>Semua Kelas</option>
-                    ${distinctClasses.map(c => `<option value="${esc(c)}" ${uiState.mappingClass === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
-                  </select>
-                  <select id="map-cat-filter" class="px-3 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
-                    <option value="ALL" ${uiState.mappingCategory === 'ALL' ? 'selected' : ''}>Semua Kategori</option>
-                    <option value="Saintek" ${uiState.mappingCategory === 'Saintek' ? 'selected' : ''}>Saintek</option>
-                    <option value="Soshum" ${uiState.mappingCategory === 'Soshum' ? 'selected' : ''}>Soshum</option>
-                    <option value="Remedial" ${uiState.mappingCategory === 'Remedial' ? 'selected' : ''}>Remedial</option>
-                    <option value="Akomodasi Khusus" ${uiState.mappingCategory === 'Akomodasi Khusus' ? 'selected' : ''}>Akomodasi Khusus</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="overflow-x-auto">
-                <table class="w-full text-left border-collapse">
-                  <thead>
-                    <tr class="bg-slate-50 text-xs font-bold text-slate-600 border-b border-slate-200">
-                      <th class="px-4 py-3 w-10">
-                        <input type="checkbox" id="map-select-all" class="w-4 h-4 accent-indigo-600 rounded" ${allFilteredSelected ? 'checked' : ''} />
-                      </th>
-                      <th class="px-4 py-3">Siswa &amp; Kelas</th>
-                      <th class="px-4 py-3">Kategori &amp; +Waktu</th>
-                      <th class="px-4 py-3">Paket Aktif</th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-slate-100 text-sm">
-                    ${students.length === 0 ? `
-                      <tr><td colspan="4" class="px-5 py-8 text-center text-slate-500">Tidak ada siswa yang sesuai pencarian.</td></tr>
-                    ` : students.map(s => {
-                      const checked = uiState.mappingSelectedIds.includes(s.id);
-                      const activePkgs = state.packages.filter(p => isStudentTargetedByPackage(p, s));
-                      const pkgNames = activePkgs.map(p => p.category).join(', ');
-                      return `
-                        <tr class="hover:bg-slate-50 ${checked ? 'bg-indigo-50/40' : ''}">
-                          <td class="px-4 py-3.5">
-                            <input type="checkbox" data-map-id="${esc(s.id)}" class="map-row-chk w-4 h-4 accent-indigo-600 rounded" ${checked ? 'checked' : ''} />
-                          </td>
-                          <td class="px-4 py-3.5">
-                            <div class="font-bold text-slate-900">${esc(s.name)}</div>
-                            <div class="text-xs text-slate-500 tabular-nums">NIS: ${esc(s.nis)} · ${esc(s.className)}</div>
-                          </td>
-                          <td class="px-4 py-3.5">
-                            <div class="text-xs font-bold text-slate-800">${esc(s.category)}</div>
-                            <div class="text-xs font-semibold tabular-nums ${s.extraTimePct > 0 ? 'text-emerald-600' : 'text-slate-500'}">+${s.extraTimePct}% Waktu</div>
-                          </td>
-                          <td class="px-4 py-3.5 text-xs text-slate-600">${esc(pkgNames || 'Belum ada')}</td>
-                        </tr>
-                      `;
-                    }).join('')}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-
-            <!-- Panel Penugasan Massal -->
-            <section class="lg:col-span-5 bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-5">
-              <div>
-                <h2 class="text-base font-extrabold text-slate-900">Penugasan Paket &amp; Akomodasi</h2>
-                <p class="text-xs text-slate-500 mt-0.5">Terapkan ke ${uiState.mappingSelectedIds.length} siswa terpilih sekaligus</p>
-              </div>
-
-              <form id="mapping-apply-form" class="space-y-4">
-                <div>
-                  <label class="block text-xs font-bold text-slate-700 mb-2">Pilih Paket Soal</label>
-                  <div class="space-y-2 max-h-52 overflow-y-auto pr-1">
-                    ${state.packages.map(pkg => `
-                      <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer">
-                        <input type="checkbox" name="map_pkg" value="${esc(pkg.id)}" class="w-4 h-4 mt-0.5 accent-indigo-600 rounded" />
-                        <div class="min-w-0">
-                          <div class="text-xs font-bold text-slate-900">${esc(pkg.title)}</div>
-                          <div class="text-[11px] text-slate-500 tabular-nums"><strong class="text-teal-700">${esc(getPackageSubject(pkg))}</strong> · ${esc(pkg.category)} · ${pkg.duration} menit</div>
-                        </div>
-                      </label>
-                    `).join('')}
+          <div class="space-y-4">
+            ${(unlaunchedPkgs.length > 0 || emptyQuestionPkgs.length > 0) ? `
+              <div class="rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3">
+                <div class="space-y-0.5">
+                  <div class="font-extrabold flex items-center gap-1.5">
+                    <i class="fa-solid fa-triangle-exclamation text-amber-600"></i>
+                    Perhatian: Paket berstatus Draft atau 0 Soal tidak akan tampil di Portal Siswa
+                  </div>
+                  <div class="text-amber-800">
+                    ${unlaunchedPkgs.length > 0 ? `${unlaunchedPkgs.length} paket masih Draft (belum diluncurkan). ` : ''}
+                    ${emptyQuestionPkgs.length > 0 ? `${emptyQuestionPkgs.length} paket belum memiliki butir soal.` : ''}
                   </div>
                 </div>
+                ${unlaunchedPkgs.some(p => state.questions.some(q => q.packageId === p.id)) ? `
+                  <button type="button" id="map-launch-ready-drafts" class="px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shrink-0">
+                    <i class="fa-solid fa-rocket mr-1"></i> Luncurkan Paket yang Sudah Ada Soal
+                  </button>
+                ` : ''}
+              </div>
+            ` : ''}
 
-                <div>
-                  <label class="block text-xs font-bold text-slate-700 mb-1.5">Mode Penugasan Paket</label>
-                  <select id="map-mode-select" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
-                    <option value="replace">Ganti Paket (Timpa daftar paket siswa)</option>
-                    <option value="append">Tambahkan ke Paket yang Sudah Ada</option>
-                  </select>
-                </div>
-
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label class="block text-xs font-bold text-slate-700 mb-1.5">Kategori Kebutuhan</label>
-                    <select id="map-cat-apply" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
-                      <option value="KEEP">-- Pertahankan --</option>
-                      <option value="Saintek">Saintek</option>
-                      <option value="Soshum">Soshum</option>
-                      <option value="Remedial">Remedial</option>
-                      <option value="Akomodasi Khusus">Akomodasi Khusus</option>
-                    </select>
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <!-- Tabel Multi-Select Siswa -->
+              <section class="lg:col-span-7 bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
+                <div class="p-5 border-b border-slate-100 space-y-3">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h2 class="text-base font-extrabold text-slate-900">Pilih Peserta Ujian (${uiState.mappingSelectedIds.length} dipilih)</h2>
+                    <button type="button" id="map-clear-sel" class="text-xs font-semibold text-slate-500 hover:text-slate-800">Bersihkan Pilihan</button>
                   </div>
-                  <div>
-                    <label class="block text-xs font-bold text-slate-700 mb-1.5">Tambahan Waktu</label>
-                    <select id="map-time-apply" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
-                      <option value="KEEP">-- Pertahankan --</option>
-                      <option value="0">+0% (Standar)</option>
-                      <option value="25">+25% Waktu</option>
-                      <option value="50">+50% Waktu</option>
+                  <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <input id="map-search-input" type="text" value="${esc(uiState.mappingSearch)}" placeholder="Cari Nama / NIS / NISN..." class="sm:col-span-2 px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30" />
+                    <select id="map-class-filter" class="px-3 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
+                      <option value="ALL" ${uiState.mappingClass === 'ALL' ? 'selected' : ''}>Semua Kelas</option>
+                      ${distinctClasses.map(c => `<option value="${esc(c)}" ${uiState.mappingClass === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
                     </select>
                   </div>
                 </div>
 
-                <button type="submit" class="w-full py-3 px-4 rounded-xl text-sm font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition-colors">
-                  <i class="fa-solid fa-check-double mr-1.5"></i> Terapkan Pemetaan ke Siswa Terpilih
-                </button>
-              </form>
-            </section>
+                <div class="overflow-x-auto">
+                  <table class="w-full text-left border-collapse">
+                    <thead>
+                      <tr class="bg-slate-50 text-xs font-bold text-slate-600 border-b border-slate-200">
+                        <th class="px-4 py-3 w-10">
+                          <input type="checkbox" id="map-select-all" class="w-4 h-4 accent-indigo-600 rounded" ${allFilteredSelected ? 'checked' : ''} />
+                        </th>
+                        <th class="px-4 py-3">Siswa &amp; Kelas</th>
+                        <th class="px-4 py-3">Paket Ditugaskan &amp; Status di Siswa</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100 text-sm">
+                      ${students.length === 0 ? `
+                        <tr><td colspan="3" class="px-5 py-8 text-center text-slate-500">Tidak ada siswa yang sesuai pencarian.</td></tr>
+                      ` : students.map(s => {
+                        const checked = uiState.mappingSelectedIds.includes(s.id);
+                        const activePkgs = state.packages.filter(p => isStudentTargetedByPackage(p, s));
+                        const pkgBadgesHtml = activePkgs.map(p => {
+                          const qCnt = state.questions.filter(q => q.packageId === p.id).length;
+                          const isDraft = p.launched === false;
+                          const badgeCls = isDraft
+                            ? 'bg-slate-100 text-slate-600 border-slate-300'
+                            : (qCnt === 0 ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200');
+                          const statusNote = isDraft ? ' (Draft)' : (qCnt === 0 ? ' (0 Soal)' : '');
+                          return `<span class="inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold border ${badgeCls}">${esc(p.title)}${statusNote}</span>`;
+                        }).join(' ');
+                        return `
+                          <tr class="hover:bg-slate-50 ${checked ? 'bg-indigo-50/40' : ''}">
+                            <td class="px-4 py-3.5">
+                              <input type="checkbox" data-map-id="${esc(s.id)}" class="map-row-chk w-4 h-4 accent-indigo-600 rounded" ${checked ? 'checked' : ''} />
+                            </td>
+                            <td class="px-4 py-3.5">
+                              <div class="font-bold text-slate-900">${esc(s.name)}</div>
+                              <div class="text-xs text-slate-500 tabular-nums">NIS: ${esc(s.nis)} · ${esc(s.className)}</div>
+                            </td>
+                            <td class="px-4 py-3.5 text-xs text-slate-600">
+                              <div class="flex flex-wrap gap-1">${pkgBadgesHtml || '<span class="text-slate-400">Belum ada</span>'}</div>
+                            </td>
+                          </tr>
+                        `;
+                      }).join('')}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              <!-- Panel Penugasan Massal -->
+              <section class="lg:col-span-5 bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-5">
+                <div>
+                  <h2 class="text-base font-extrabold text-slate-900">Penugasan Paket Ujian</h2>
+                  <p class="text-xs text-slate-500 mt-0.5">Terapkan ke ${uiState.mappingSelectedIds.length} siswa terpilih sekaligus</p>
+                </div>
+
+                <form id="mapping-apply-form" class="space-y-4">
+                  <div>
+                    <label class="block text-xs font-bold text-slate-700 mb-2">Pilih Paket Soal</label>
+                    <div class="space-y-2 max-h-60 overflow-y-auto pr-1">
+                      ${state.packages.map(pkg => {
+                        const qCnt = state.questions.filter(q => q.packageId === pkg.id).length;
+                        const isLaunched = pkg.launched !== false;
+                        const tLabel = formatPackageTargetSummary(pkg);
+                        return `
+                          <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer">
+                            <input type="checkbox" name="map_pkg" value="${esc(pkg.id)}" class="w-4 h-4 mt-0.5 accent-indigo-600 rounded" />
+                            <div class="min-w-0 flex-1">
+                              <div class="text-xs font-bold text-slate-900">${esc(pkg.title)}</div>
+                              <div class="text-[11px] text-slate-500 tabular-nums mt-0.5"><strong class="text-teal-700">${esc(getPackageSubject(pkg))}</strong> · ${esc(pkg.category)} · ${pkg.duration} mnt</div>
+                              <div class="flex flex-wrap items-center gap-1 mt-1">
+                                <span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${isLaunched ? (qCnt > 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700') : 'bg-rose-50 text-rose-700'}">
+                                  ${!isLaunched ? 'Draft (Belum Tampil di Siswa)' : (qCnt === 0 ? '0 Soal' : `Siap · ${qCnt} soal`)}
+                                </span>
+                                <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600">${esc(tLabel)}</span>
+                              </div>
+                            </div>
+                          </label>
+                        `;
+                      }).join('')}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label class="block text-xs font-bold text-slate-700 mb-1.5">Mode Penugasan Paket</label>
+                    <select id="map-mode-select" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
+                      <option value="replace">Ganti Paket (Timpa daftar paket siswa)</option>
+                      <option value="append">Tambahkan ke Paket yang Sudah Ada</option>
+                    </select>
+                  </div>
+
+                  <button type="submit" class="w-full py-3 px-4 rounded-xl text-sm font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition-colors">
+                    <i class="fa-solid fa-check-double mr-1.5"></i> Terapkan Pemetaan ke Siswa Terpilih
+                  </button>
+                </form>
+              </section>
+            </div>
           </div>
         `;
 
+        if (document.getElementById('map-launch-ready-drafts')) {
+          document.getElementById('map-launch-ready-drafts').onclick = () => {
+            let cnt = 0;
+            state.packages.forEach(p => {
+              if (p.launched === false && state.questions.some(q => q.packageId === p.id)) {
+                p.launched = true;
+                cnt++;
+              }
+            });
+            saveState(true);
+            showToast(`${cnt} paket soal yang sudah memiliki soal kini Diluncurkan ke siswa.`, 'success');
+            renderAdminContentOnly();
+          };
+        }
         document.getElementById('map-search-input').oninput = (e) => {
           uiState.mappingSearch = e.target.value;
           renderAdminContentOnly();
@@ -5000,10 +5771,6 @@
         };
         document.getElementById('map-class-filter').onchange = (e) => {
           uiState.mappingClass = e.target.value;
-          renderAdminContentOnly();
-        };
-        document.getElementById('map-cat-filter').onchange = (e) => {
-          uiState.mappingCategory = e.target.value;
           renderAdminContentOnly();
         };
         document.getElementById('map-clear-sel').onclick = () => {
@@ -5036,26 +5803,40 @@
           }
           const chosenPkgs = Array.from(document.querySelectorAll('input[name="map_pkg"]:checked')).map(c => c.value);
           const mode = document.getElementById('map-mode-select').value;
-          const newCat = document.getElementById('map-cat-apply').value;
-          const newTime = document.getElementById('map-time-apply').value;
 
-          if (chosenPkgs.length === 0 && newCat === 'KEEP' && newTime === 'KEEP') {
-            showToast('Pilih paket soal atau perubahan kategori/waktu yang ingin diterapkan.', 'warning');
+          if (chosenPkgs.length === 0) {
+            showToast('Pilih minimal satu paket soal yang ingin diterapkan.', 'warning');
             return;
           }
 
           state.users.forEach(u => {
             if (uiState.mappingSelectedIds.includes(u.id)) {
-              if (chosenPkgs.length > 0) {
-                if (mode === 'replace') u.assignedPackages = [...chosenPkgs];
-                else u.assignedPackages = Array.from(new Set([...(u.assignedPackages || []), ...chosenPkgs]));
-              }
-              if (newCat !== 'KEEP') u.category = newCat;
-              if (newTime !== 'KEEP') u.extraTimePct = Number(newTime);
+              if (mode === 'replace') u.assignedPackages = [...chosenPkgs];
+              else u.assignedPackages = Array.from(new Set([...(u.assignedPackages || []), ...chosenPkgs]));
             }
           });
-          saveState();
-          showToast(`Pemetaan berhasil diperbarui untuk ${uiState.mappingSelectedIds.length} siswa.`, 'success');
+          // Sinkronkan juga jika ada paket bertarget CUSTOM agar siswa terpilih tetap menerima paketnya
+          state.packages.forEach(p => {
+            if (p.targetMode === 'CUSTOM') {
+              const prevStus = Array.isArray(p.targetStudentIds) ? p.targetStudentIds : [];
+              if (chosenPkgs.includes(p.id)) {
+                p.targetStudentIds = Array.from(new Set([...prevStus, ...uiState.mappingSelectedIds]));
+              } else if (mode === 'replace') {
+                p.targetStudentIds = prevStus.filter(id => !uiState.mappingSelectedIds.includes(id));
+              }
+            }
+          });
+          saveState(true);
+          const draftChosen = chosenPkgs.filter(pid => {
+            const p = state.packages.find(x => x.id === pid);
+            return p && p.launched === false;
+          });
+          const zeroQChosen = chosenPkgs.filter(pid => state.questions.filter(q => q.packageId === pid).length === 0);
+          if (draftChosen.length > 0 || zeroQChosen.length > 0) {
+            showToast(`Pemetaan disimpan untuk ${uiState.mappingSelectedIds.length} siswa. Catatan: ${draftChosen.length} paket masih Draft dan ${zeroQChosen.length} paket masih 0 soal — luncurkan & isi soal agar tampil di siswa.`, 'warning', 6500);
+          } else {
+            showToast(`Pemetaan berhasil diperbarui & disinkronkan untuk ${uiState.mappingSelectedIds.length} siswa.`, 'success');
+          }
           renderAdminContentOnly();
         };
       }
@@ -5158,13 +5939,12 @@
                     <th class="px-4 py-3.5">Nama Lengkap (Klik untuk Detail)</th>
                     <th class="px-4 py-3.5">Kelas &amp; Absen</th>
                     <th class="px-4 py-3.5">Wali Kelas &amp; Status</th>
-                    <th class="px-4 py-3.5">Kategori &amp; +Waktu</th>
                     <th class="px-4 py-3.5 text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100 text-sm">
                   ${students.length === 0 ? `
-                    <tr><td colspan="7" class="px-5 py-10 text-center text-slate-500">Tidak ada data siswa yang sesuai filter.</td></tr>
+                    <tr><td colspan="6" class="px-5 py-10 text-center text-slate-500">Tidak ada data siswa yang sesuai filter.</td></tr>
                   ` : students.map(s => `
                     <tr class="hover:bg-slate-50">
                       <td class="px-4 py-3.5">
@@ -5190,10 +5970,6 @@
                       <td class="px-4 py-3.5">
                         <div class="text-xs font-semibold text-slate-800 truncate max-w-[170px]">${esc(s.waliKelas || '-')}</div>
                         <div class="text-[11px] font-bold ${(s.statusSiswa || 'Aktif').toLowerCase() === 'aktif' ? 'text-emerald-600' : 'text-amber-600'}">${esc(s.statusSiswa || 'Aktif')} · ${esc(s.tahunAjaran || state.settings.academicYear)}</div>
-                      </td>
-                      <td class="px-4 py-3.5">
-                        <span class="inline-block px-2.5 py-0.5 rounded-lg text-xs font-bold border ${getCategoryBadgeClass(s.category)}">${esc(s.category)}</span>
-                        <div class="text-xs tabular-nums font-bold mt-1 ${s.extraTimePct > 0 ? 'text-emerald-600' : 'text-slate-500'}">+${s.extraTimePct}% Waktu</div>
                       </td>
                       <td class="px-4 py-3.5 text-right space-x-1 whitespace-nowrap">
                         <button type="button" data-detail-stu="${esc(s.id)}" class="stu-detail-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200" title="Lihat Informasi">Info</button>
@@ -5542,7 +6318,10 @@
                           </td>
                           <td class="px-4 py-4">
                             ${statusBadgeHtml}
-                            <div class="text-[11px] text-slate-500 mt-1.5 tabular-nums">Target: <strong>${info.assignedCount} siswa</strong></div>
+                            <div class="text-[11px] mt-1.5 tabular-nums ${info.assignedCount === 0 ? 'text-rose-600 font-bold' : 'text-slate-500'}">
+                              Target: <strong>${info.assignedCount} siswa</strong>
+                              ${info.assignedCount === 0 ? `<button type="button" data-edit-pkg="${esc(pkg.id)}" class="pkg-edit-btn ml-1 underline text-indigo-700 hover:text-indigo-900">Atur Target</button>` : ''}
+                            </div>
                           </td>
                           <td class="px-4 py-4 text-right whitespace-nowrap">
                             <div class="inline-flex flex-wrap justify-end gap-1.5">
@@ -5602,7 +6381,7 @@
               }
             });
             uiState.bankPkgSelectedIds = [];
-            saveState();
+            saveState(true);
             showToast(`${launchedCount} paket soal ditandai Siap Diluncurkan.`, 'success');
             renderAdminContentOnly();
           };
@@ -5616,13 +6395,15 @@
               confirmLabel: 'Hapus Paket',
               onConfirm: () => {
                 const delIds = [...uiState.bankPkgSelectedIds];
+                markDeletedIds('packages', delIds);
+                markDeletedIds('questions', state.questions.filter(q => delIds.includes(q.packageId)).map(q => q.id));
                 state.packages = state.packages.filter(p => !delIds.includes(p.id));
                 state.questions = state.questions.filter(q => !delIds.includes(q.packageId));
                 state.users.forEach(u => {
                   if (Array.isArray(u.assignedPackages)) u.assignedPackages = u.assignedPackages.filter(id => !delIds.includes(id));
                 });
                 uiState.bankPkgSelectedIds = [];
-                saveState();
+                saveState(true);
                 showToast(`${cnt} paket soal berhasil dihapus.`, 'success');
                 renderAdminContentOnly();
               }
@@ -5632,7 +6413,7 @@
 
         document.getElementById('bank-toggle-global-key').onclick = () => {
           state.settings.showKeyToStudent = !state.settings.showKeyToStudent;
-          saveState();
+          saveState(true);
           showToast(
             state.settings.showKeyToStudent
               ? 'Default Global: Kunci & Pembahasan kini DITAMPILKAN ke siswa.'
@@ -5661,7 +6442,7 @@
             if (!pkg) return;
             const currentlyVisible = isPackageKeyVisible(pkg);
             pkg.showKey = currentlyVisible ? 'hide' : 'show';
-            saveState();
+            saveState(true);
             showToast(
               pkg.showKey === 'show'
                 ? `Kunci & Pembahasan untuk "${pkg.title}" kini DITAMPILKAN ke siswa.`
@@ -5676,7 +6457,7 @@
             const pkg = state.packages.find(p => p.id === btn.dataset.toggleLaunch);
             if (!pkg) return;
             pkg.launched = pkg.launched === false;
-            saveState();
+            saveState(true);
             showToast(pkg.launched ? `Paket "${pkg.title}" kini Siap Diluncurkan ke peserta.` : `Paket "${pkg.title}" dialihkan ke Draft / Ditahan.`, 'success');
             renderAdminContentOnly();
           };
@@ -5702,6 +6483,8 @@
               message: `Paket "${pkg.title}" beserta seluruh butir soal di dalamnya akan dihapus.`,
               confirmLabel: 'Hapus Paket',
               onConfirm: () => {
+                markDeletedIds('packages', [pkg.id]);
+                markDeletedIds('questions', state.questions.filter(q => q.packageId === pkg.id).map(q => q.id));
                 state.packages = state.packages.filter(p => p.id !== pkg.id);
                 state.questions = state.questions.filter(q => q.packageId !== pkg.id);
                 state.users.forEach(u => {
@@ -5833,6 +6616,7 @@
               message: 'Butir soal ini akan dihapus permanen dari paket.',
               confirmLabel: 'Hapus',
               onConfirm: () => {
+                markDeletedIds('questions', [btn.dataset.pqmDel]);
                 state.questions = state.questions.filter(q => q.id !== btn.dataset.pqmDel);
                 saveState();
                 showToast('Butir soal dihapus.', 'success');
@@ -6082,20 +6866,41 @@
         }
       }
 
+      function checkPkgPreviewTimeWarningNotification() {
+        const sim = uiState.pkgPreview;
+        if (!sim || sim.paused) return;
+        const rem = Number(sim.remainingSeconds) || 0;
+        const isUnderTenMin = rem > 0 && rem < 600;
+        const isCritical = rem > 0 && rem <= 300;
+        const timerEl = document.getElementById('pkg-pv-timer-display');
+        if (timerEl) {
+          timerEl.textContent = formatTimer(rem);
+          timerEl.classList.remove('bg-slate-900', 'bg-amber-500', 'bg-rose-600', 'text-slate-950', 'text-white', 'timer-critical');
+          if (isCritical) {
+            timerEl.classList.add('bg-rose-600', 'text-white', 'timer-critical');
+          } else if (isUnderTenMin) {
+            timerEl.classList.add('bg-amber-500', 'text-slate-950');
+          } else {
+            timerEl.classList.add('bg-slate-900', 'text-white');
+          }
+        }
+        const warnBanner = document.getElementById('pv-time-warning-banner');
+        const warnClock = document.getElementById('pv-time-warning-clock');
+        if (warnClock) warnClock.textContent = formatTimer(rem);
+        if (warnBanner) warnBanner.classList.toggle('hidden', !isUnderTenMin);
+        if (isUnderTenMin && !sim.tenMinNotified) {
+          sim.tenMinNotified = true;
+          showToast('Peringatan Waktu Simulasi: Sisa waktu ujian kurang dari 10 menit lagi!', 'warning', 7000);
+        }
+      }
+
       function startPkgPreviewTimer() {
         stopPkgPreviewTimer();
         pkgPreviewTimerInterval = setInterval(() => {
           const sim = uiState.pkgPreview;
           if (!sim || sim.paused) return;
           if (sim.remainingSeconds > 0) sim.remainingSeconds -= 1;
-          const timerEl = document.getElementById('pkg-pv-timer-display');
-          if (timerEl) {
-            timerEl.textContent = formatTimer(sim.remainingSeconds);
-            if (sim.remainingSeconds <= 300) {
-              timerEl.classList.add('bg-rose-600', 'text-white', 'timer-critical');
-              timerEl.classList.remove('bg-slate-900', 'text-white');
-            }
-          }
+          checkPkgPreviewTimeWarningNotification();
           if (sim.remainingSeconds <= 0) {
             sim.paused = true;
             showToast('Waktu simulasi preview habis.', 'info');
@@ -6129,10 +6934,12 @@
           matchingOptions: matchingOptionMaps,
           remainingSeconds: (Number(pkg.duration) || 40) * 60,
           showKeyHint: false,
-          paused: false
+          paused: false,
+          tenMinNotified: false
         };
         startPkgPreviewTimer();
         renderApp();
+        checkPkgPreviewTimeWarningNotification();
       }
 
       function openPkgPreviewScoreModal() {
@@ -6266,6 +7073,7 @@
         if (sim.currentIndex >= qs.length) sim.currentIndex = 0;
         const q = qs[sim.currentIndex];
         const isCritical = sim.remainingSeconds <= 300;
+        const isUnderTenMin = sim.remainingSeconds > 0 && sim.remainingSeconds < 600;
         const isLaunched = pkg.launched !== false;
         const letters = ['A', 'B', 'C', 'D', 'E'];
 
@@ -6332,7 +7140,7 @@
                     <i class="fa-solid ${isLaunched ? 'fa-pause' : 'fa-rocket'} mr-1"></i> ${isLaunched ? 'Alihkan Draft' : 'Luncurkan Paket'}
                   </button>
                   <div class="flex items-center gap-1">
-                    <div id="pkg-pv-timer-display" class="px-3 py-2 rounded-xl font-mono text-xs sm:text-sm font-extrabold tabular-nums ${isCritical ? 'bg-rose-600 text-white timer-critical' : 'bg-slate-900 text-white'}">
+                    <div id="pkg-pv-timer-display" class="px-3 py-2 rounded-xl font-mono text-xs sm:text-sm font-extrabold tabular-nums ${isCritical ? 'bg-rose-600 text-white timer-critical' : (isUnderTenMin ? 'bg-amber-500 text-slate-950' : 'bg-slate-900 text-white')}">
                       ${formatTimer(sim.remainingSeconds)}
                     </div>
                     <button type="button" id="pv-exam-pause-btn" title="${sim.paused ? 'Lanjutkan Timer' : 'Jeda Timer'}" class="w-9 h-9 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 flex items-center justify-center text-xs">
@@ -6348,6 +7156,18 @@
                 </div>
               </div>
             </header>
+
+            <div id="pv-time-warning-banner" class="${isUnderTenMin ? '' : 'hidden'} max-w-7xl w-full mx-auto px-4 sm:px-6 pt-4">
+              <div class="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 flex flex-wrap items-center justify-between gap-3 text-xs shadow-sm">
+                <div class="flex items-center gap-2.5 font-bold">
+                  <i class="fa-solid fa-hourglass-half text-amber-600"></i>
+                  <span>Notifikasi Waktu Otomatis: Sisa waktu pengerjaan kurang dari 10 menit lagi!</span>
+                </div>
+                <div class="px-3 py-1 rounded-xl font-mono font-extrabold tabular-nums bg-amber-500 text-slate-950">
+                  Sisa: <span id="pv-time-warning-clock">${formatTimer(sim.remainingSeconds)}</span>
+                </div>
+              </div>
+            </div>
 
             <!-- Main Split Layout Identik CBT Siswa -->
             <main class="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -7135,7 +7955,7 @@
                   <div class="grid grid-cols-1 md:grid-cols-12 gap-3">
                     <div class="md:col-span-6">
                       <label class="block text-xs font-bold text-slate-700 mb-1.5">Kueri Konsep / Topik</label>
-                      <input id="ai-sem-query" type="text" placeholder="Contoh: analisis anggaran keuangan, peluang kejadian, energi fisika..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+                      <input id="ai-sem-query" type="text" value="${esc(uiState.semanticQuery || '')}" placeholder="Contoh: analisis anggaran keuangan, peluang kejadian, energi fisika..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
                     </div>
                     <div class="md:col-span-3">
                       <label class="block text-xs font-bold text-slate-700 mb-1.5">Target Pencocokan</label>
@@ -7394,6 +8214,12 @@
         }
 
         // Semantic Search tab handlers
+        const semQueryInput = document.getElementById('ai-sem-query');
+        if (semQueryInput) {
+          semQueryInput.oninput = (e) => {
+            uiState.semanticQuery = e.target.value;
+          };
+        }
         const semForm = document.getElementById('ai-sem-form');
         if (semForm) {
           semForm.onsubmit = async (e) => {
@@ -7402,20 +8228,39 @@
               showToast('Fitur Pencarian Semantik AI memerlukan akses melalui Portal Server Penuh.', 'warning');
               return;
             }
-            const qText = document.getElementById('ai-sem-query')?.value || '';
+            const qText = (document.getElementById('ai-sem-query')?.value || '').trim();
+            uiState.semanticQuery = qText;
             const scope = document.getElementById('ai-sem-scope')?.value || 'questions';
             const mediaInput = document.getElementById('ai-sem-media');
             const mediaFile = mediaInput && mediaInput.files && mediaInput.files[0];
 
+            if (!qText && !mediaFile) {
+              showToast('Masukkan teks pencarian atau unggah gambar/audio referensi terlebih dahulu.', 'warning');
+              if (semQueryInput) semQueryInput.focus();
+              return;
+            }
+
             let queryMedia = null;
             if (mediaFile) {
+              let inferredMime = String(mediaFile.type || '').split(';')[0].trim().toLowerCase();
+              if (!inferredMime) {
+                const lowerName = String(mediaFile.name || '').toLowerCase();
+                if (lowerName.endsWith('.png')) inferredMime = 'image/png';
+                else if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) inferredMime = 'image/jpeg';
+                else if (lowerName.endsWith('.webp')) inferredMime = 'image/webp';
+                else if (lowerName.endsWith('.mp3')) inferredMime = 'audio/mpeg';
+                else if (lowerName.endsWith('.wav')) inferredMime = 'audio/wav';
+                else if (lowerName.endsWith('.ogg')) inferredMime = 'audio/ogg';
+                else if (lowerName.endsWith('.webm')) inferredMime = 'audio/webm';
+                else if (lowerName.endsWith('.m4a') || lowerName.endsWith('.mp4')) inferredMime = 'audio/mp4';
+              }
               const dataUrl = await new Promise((resolve, reject) => {
                 const reader = new FileReader();
                 reader.onload = () => resolve(String(reader.result || ''));
                 reader.onerror = () => reject(new Error('Gagal membaca media.'));
                 reader.readAsDataURL(mediaFile);
               });
-              queryMedia = { mimeType: mediaFile.type, dataBase64: dataUrl };
+              queryMedia = { mimeType: inferredMime, dataBase64: dataUrl };
             }
 
             const candidates = scope === 'docs'
@@ -7434,6 +8279,11 @@
                     meta: { kind: 'question', packageId: q.packageId }
                   };
                 });
+
+            if (candidates.length === 0) {
+              showToast(scope === 'docs' ? 'Belum ada arsip dokumen cloud untuk dicocokkan.' : 'Belum ada butir soal di Bank Soal untuk dicocokkan.', 'warning');
+              return;
+            }
 
             uiState.semanticLoading = true;
             renderAdminContentOnly();
@@ -7918,19 +8768,54 @@
           for (let i = 0; i < 6; i++) tok += chars[Math.floor(Math.random() * chars.length)];
           document.getElementById('global-token-input').value = tok;
         };
-        document.getElementById('save-global-token-btn').onclick = () => {
+        document.getElementById('save-global-token-btn').onclick = async () => {
           const val = document.getElementById('global-token-input').value.trim().toUpperCase();
           if (!val) { showToast('Token tidak boleh kosong.', 'warning'); return; }
+          if (publicBootstrap.backendAvailable && authToken && authToken !== 'STATIC_LOCAL_SESSION') {
+            try {
+              const resp = await apiFetch('/api/admin/token', {
+                method: 'POST',
+                body: JSON.stringify({ globalToken: val, syncAllPackages: false })
+              });
+              state.settings.globalToken = resp.globalToken || val;
+              if (resp.version) lastKnownServerVersion = String(resp.version);
+              scheduleCloudWorkspaceSync(true);
+              showToast(`Token Global diperbarui menjadi ${state.settings.globalToken}.`, 'success');
+              renderAdminPanel();
+              return;
+            } catch (err) {
+              showToast(err.message || 'Gagal memperbarui Token Global.', 'error');
+              return;
+            }
+          }
           state.settings.globalToken = val;
-          saveState();
+          saveState(true);
           showToast(`Token Global diperbarui menjadi ${val}.`, 'success');
           renderAdminPanel();
         };
-        document.getElementById('sync-all-token-btn').onclick = () => {
+        document.getElementById('sync-all-token-btn').onclick = async () => {
           const val = document.getElementById('global-token-input').value.trim().toUpperCase();
+          if (publicBootstrap.backendAvailable && authToken && authToken !== 'STATIC_LOCAL_SESSION') {
+            try {
+              const resp = await apiFetch('/api/admin/token', {
+                method: 'POST',
+                body: JSON.stringify({ globalToken: val || state.settings.globalToken, syncAllPackages: true })
+              });
+              state.settings.globalToken = resp.globalToken || val || state.settings.globalToken;
+              if (Array.isArray(resp.packages)) state.packages = resp.packages;
+              if (resp.version) lastKnownServerVersion = String(resp.version);
+              scheduleCloudWorkspaceSync(true);
+              showToast(`Seluruh paket soal disinkronkan ke Token Global (${state.settings.globalToken}).`, 'success');
+              renderAdminPanel();
+              return;
+            } catch (err) {
+              showToast(err.message || 'Gagal menyinkronkan token paket.', 'error');
+              return;
+            }
+          }
           if (val) state.settings.globalToken = val;
           state.packages.forEach(p => { p.tokenMode = 'global'; });
-          saveState();
+          saveState(true);
           showToast(`Seluruh paket soal disinkronkan ke Token Global (${state.settings.globalToken}).`, 'success');
           renderAdminPanel();
         };
@@ -8089,6 +8974,8 @@
                     return;
                   }
                 }
+                markDeletedIds('sessions', state.sessions.filter(s => s.studentId === stuId && s.packageId === pkgId).map(s => s.id));
+                markDeletedIds('results', state.results.filter(r => r.studentId === stuId && r.packageId === pkgId).map(r => r.id));
                 state.sessions = state.sessions.filter(s => !(s.studentId === stuId && s.packageId === pkgId));
                 state.results = state.results.filter(r => !(r.studentId === stuId && r.packageId === pkgId));
                 saveState();
@@ -8988,6 +9875,7 @@
               message: 'Rekap nilai terpilih akan dihapus permanen.',
               confirmLabel: 'Hapus Nilai',
               onConfirm: () => {
+                markDeletedIds('results', uiState.rekapSelectedIds);
                 state.results = state.results.filter(r => !uiState.rekapSelectedIds.includes(r.id));
                 uiState.rekapSelectedIds = [];
                 saveState();
@@ -9042,6 +9930,7 @@
               message: 'Data nilai ini akan dihapus permanen.',
               confirmLabel: 'Hapus',
               onConfirm: () => {
+                markDeletedIds('results', [btn.dataset.delRes]);
                 state.results = state.results.filter(r => r.id !== btn.dataset.delRes);
                 saveState();
                 showToast('Data nilai dihapus.', 'success');
@@ -9294,7 +10183,7 @@
                           </td>
                           <td class="px-4 py-3.5 text-xs text-slate-700">
                             <div class="font-semibold text-slate-800">${esc(u.className || '-')}</div>
-                            ${hasStu ? `<div class="text-[11px] text-slate-500 mt-0.5">${esc(u.category || 'Saintek')} (+${Number(u.extraTimePct) || 0}% waktu)</div>` : `<div class="text-[11px] text-slate-400 mt-0.5">${esc(u.category || rm.shortLabel)}</div>`}
+                            ${hasStu ? `<div class="text-[11px] text-slate-500 mt-0.5">${hasStf ? 'Staf &amp; Peserta CBT' : 'Peserta CBT'}</div>` : `<div class="text-[11px] text-slate-400 mt-0.5">${esc(rm.shortLabel)} Panel</div>`}
                           </td>
                           <td class="px-4 py-3.5 text-xs">
                             <div class="font-mono ${pwDisplay === 'Belum Diatur' ? 'text-rose-600 font-bold font-sans' : 'text-slate-700'}">${esc(pwDisplay)}</div>
@@ -9783,39 +10672,98 @@
             </section>
           `;
         } else {
+          const isPreviewOrigin = window.location.origin.includes('ais-dev-') || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+          const portalShareUrl = isPreviewOrigin
+            ? FULLSTACK_APP_URL
+            : window.location.origin;
           tabBodyHtml = `
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch">
-              <section class="bg-white rounded-3xl border border-indigo-200 p-6 sm:p-7 shadow-sm space-y-4 flex flex-col justify-between">
+            <div class="space-y-6">
+              <section class="bg-white rounded-3xl border border-emerald-200 p-6 sm:p-7 shadow-sm space-y-4">
+                <div class="flex flex-wrap items-start justify-between gap-4">
+                  <div class="flex items-start gap-3.5">
+                    <div class="w-11 h-11 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                      <i class="fa-solid fa-share-nodes text-lg"></i>
+                    </div>
+                    <div>
+                      <h3 class="text-base font-extrabold text-slate-900">Link Portal Ujian (Semua Perangkat)</h3>
+                      <p class="text-xs text-slate-600 mt-1 leading-relaxed">
+                        Bagikan tautan di bawah ini kepada siswa, guru, dan pengawas agar dapat langsung masuk dari HP, tablet, laptop, maupun komputer sekolah.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+                <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                  <input id="share-portal-url-input" type="text" readonly value="${esc(portalShareUrl)}" class="flex-1 px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm font-mono font-semibold text-slate-800 select-all" />
+                  <button type="button" id="copy-portal-url-btn" class="px-4 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors shrink-0">
+                    <i class="fa-regular fa-copy mr-1.5"></i> Salin Link
+                  </button>
+                  <button type="button" id="copy-portal-invite-btn" class="px-4 py-2.5 rounded-xl text-xs font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 transition-colors shrink-0">
+                    <i class="fa-solid fa-paper-plane mr-1.5"></i> Salin Pesan Undangan
+                  </button>
+                </div>
+                ${isPreviewOrigin ? `
+                  <div class="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1">
+                    <div class="font-extrabold flex items-center gap-1.5"><i class="fa-solid fa-circle-info text-amber-600"></i> Info Penting: Mode Preview vs Link Publik</div>
+                    <p class="leading-relaxed">
+                      Anda sedang berada di halaman <strong>Preview (${esc(window.location.origin)})</strong> yang memakai database terpisah dari <strong>Link Publik (${esc(FULLSTACK_APP_URL)})</strong>. Agar pengaturan &amp; paket soal langsung tampil di siswa pada Link Publik, klik <strong>Share / Publish ulang</strong> setelah menyetting, atau atur langsung dengan login Admin di Link Publik — maupun pindahkan via <strong>Ekspor / Impor Cadangan (.json)</strong> di bawah.
+                    </p>
+                  </div>
+                ` : ''}
+                <div class="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                  <div class="text-xs text-slate-600">
+                    <strong>Cadangan &amp; Pindah Server (.json):</strong> Ekspor seluruh data (pengaturan, siswa, paket, soal) lalu impor ke server lain secara utuh.
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button type="button" id="export-full-backup-btn" class="px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white transition-colors">
+                      <i class="fa-solid fa-download mr-1.5"></i> Ekspor Cadangan (.json)
+                    </button>
+                    <label class="cursor-pointer px-3.5 py-2 rounded-xl text-xs font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 transition-colors">
+                      <i class="fa-solid fa-upload mr-1.5"></i> Impor Cadangan (.json)
+                      <input id="import-full-backup-input" type="file" accept=".json,application/json" class="hidden" />
+                    </label>
+                  </div>
+                </div>
+              </section>
+
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch">
+                <section class="bg-white rounded-3xl border border-indigo-200 p-6 sm:p-7 shadow-sm space-y-4 flex flex-col justify-between">
                 <div class="space-y-4">
                   <div class="w-11 h-11 rounded-2xl bg-indigo-100 text-indigo-600 flex items-center justify-center">
-                    <i class="fa-solid fa-cloud text-lg"></i>
+                    <i class="fa-solid fa-database text-lg"></i>
                   </div>
                   <div>
-                    <h3 class="text-base font-extrabold text-slate-900">Sinkronisasi Lintas Perangkat (Cloud)</h3>
+                    <h3 class="text-base font-extrabold text-slate-900">Database Cloud (Firestore &amp; Lintas Perangkat)</h3>
                     <p class="text-xs text-slate-600 mt-1 leading-relaxed">
-                      Hubungkan akun Google koordinator agar pengaturan sekolah, paket soal, butir AKM/HOTS, dan analisis dokumen selalu tersinkronisasi di semua perangkat.
+                      Aktifkan koneksi Google koordinator agar seluruh pengaturan sekolah, TA, data siswa, paket soal, dan butir AKM/HOTS tersimpan permanen di Cloud Firestore dan otomatis sinkron antara Preview, Link Publik, serta perangkat lain.
                     </p>
                   </div>
                   ${uiState.cloudSnapshot?.user ? `
                     <div class="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs space-y-1">
-                      <div class="font-extrabold text-emerald-900 truncate">${esc(uiState.cloudSnapshot.user.email)}</div>
+                      <div class="font-extrabold text-emerald-900 truncate"><i class="fa-solid fa-circle-check text-emerald-600 mr-1"></i> ${esc(uiState.cloudSnapshot.user.email)}</div>
                       <div class="text-emerald-700 tabular-nums">
-                        Tersinkron: ${(uiState.cloudSnapshot.packages || []).length} paket · ${(uiState.cloudSnapshot.questions || []).length} soal · ${(uiState.cloudSnapshot.docAnalyses || []).length} dokumen
+                        Tersinkron: ${uiState.cloudSnapshot.memberCount || 0} akun/siswa · ${(uiState.cloudSnapshot.packages || []).length} paket · ${uiState.cloudSnapshot.questionCount || (uiState.cloudSnapshot.questions || []).length} soal · ${(uiState.cloudSnapshot.docAnalyses || []).length} dokumen
                       </div>
                     </div>
-                  ` : ''}
+                  ` : `
+                    <div class="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                      <span class="font-bold">Belum terhubung ke Cloud Firestore.</span> Masuk dengan akun Google Admin agar database Cloud aktif otomatis.
+                    </div>
+                  `}
                 </div>
                 <div class="space-y-2 pt-2">
                   ${uiState.cloudSnapshot?.user ? `
                     <button type="button" id="adm-cloud-push-now" class="w-full py-2.5 px-4 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors">
-                      <i class="fa-solid fa-rotate mr-1.5"></i> Sinkronkan Data ke Cloud Sekarang
+                      <i class="fa-solid fa-cloud-arrow-up mr-1.5"></i> Kirim Data Server Ini ke Cloud
+                    </button>
+                    <button type="button" id="adm-cloud-pull-now" class="w-full py-2.5 px-4 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors">
+                      <i class="fa-solid fa-cloud-arrow-down mr-1.5"></i> Muat Data Cloud ke Server Ini
                     </button>
                     <button type="button" id="adm-cloud-signout" class="w-full py-2 px-4 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors">
                       Putuskan Akun Google
                     </button>
                   ` : `
-                    <button type="button" id="adm-cloud-signin" class="w-full py-3 px-4 rounded-xl text-xs font-bold bg-white border border-slate-200 hover:bg-indigo-50 text-slate-800 hover:text-indigo-700 shadow-xs transition-colors">
-                      <i class="fa-brands fa-google text-rose-500 mr-1.5"></i> Masuk dengan Google untuk Cloud Sync
+                    <button type="button" id="adm-cloud-signin" class="w-full py-3 px-4 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition-colors">
+                      <i class="fa-brands fa-google mr-1.5"></i> Hidupkan &amp; Hubungkan Cloud Database
                     </button>
                   `}
                 </div>
@@ -9839,6 +10787,7 @@
                   </button>
                 </div>
               </section>
+              </div>
             </div>
           `;
         }
@@ -9860,8 +10809,10 @@
         if (activeTab === 'identity') {
           document.getElementById('cbt-settings-identity-form').onsubmit = (e) => {
             e.preventDefault();
+            const prevAcademicYear = String(state.settings.academicYear || '').trim();
+            const nextAcademicYear = document.getElementById('set-academic-year').value.trim();
             state.settings.schoolName = document.getElementById('set-school-name').value.trim();
-            state.settings.academicYear = document.getElementById('set-academic-year').value.trim();
+            state.settings.academicYear = nextAcademicYear;
             state.settings.schoolAddress = document.getElementById('set-school-addr').value.trim();
             state.settings.principalName = document.getElementById('set-principal-name').value.trim();
             state.settings.principalNip = document.getElementById('set-principal-nip').value.trim();
@@ -9871,12 +10822,19 @@
             state.settings.showScoreToStudent = document.getElementById('set-show-score').checked;
             state.settings.showKeyToStudent = document.getElementById('set-show-key').checked;
             state.settings.showDemoQuickAccess = document.getElementById('set-show-demo-login').checked;
+            if (nextAcademicYear && nextAcademicYear !== prevAcademicYear) {
+              state.users.forEach(u => {
+                if (hasUserRole(u, 'student') && (!u.tahunAjaran || String(u.tahunAjaran).trim() === prevAcademicYear)) {
+                  u.tahunAjaran = nextAcademicYear;
+                }
+              });
+            }
             if (!state.settings.siteTitle) {
               state.settings.siteTitle = `${state.settings.schoolName} — CBT Adaptif`;
             }
-            saveState();
+            saveState(true);
             applyBrandingAndFavicon();
-            showToast('Identitas Sekolah & Konfigurasi Ujian berhasil disimpan.', 'success');
+            showToast('Identitas Sekolah & Konfigurasi Ujian berhasil disimpan & disinkronkan.', 'success');
             renderAdminPanel();
           };
         } else if (activeTab === 'branding') {
@@ -9970,6 +10928,13 @@
                   return;
                 }
                 try {
+                  if (adminSyncTimer) {
+                    clearTimeout(adminSyncTimer);
+                    adminSyncTimer = null;
+                  }
+                  adminSyncQueued = false;
+                  clearPendingStateDeletes();
+                  lastCloudSyncSignature = '';
                   const resp = await apiFetch('/api/admin/reset-demo', { method: 'POST' });
                   if (resp && resp.state && Array.isArray(resp.state.users)) applyFullAdminState(resp.state);
                   applyBrandingAndFavicon();
@@ -9982,6 +10947,106 @@
             });
           };
 
+          const copyPortalText = async (txt) => {
+            try {
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(txt);
+                return true;
+              }
+            } catch {}
+            const ta = document.createElement('textarea');
+            ta.value = txt;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand('copy');
+            ta.remove();
+            return ok;
+          };
+
+          if (document.getElementById('copy-portal-url-btn')) {
+            document.getElementById('copy-portal-url-btn').onclick = async () => {
+              const val = document.getElementById('share-portal-url-input')?.value || FULLSTACK_APP_URL;
+              await copyPortalText(val);
+              showToast('Link portal ujian berhasil disalin!', 'success');
+            };
+          }
+          if (document.getElementById('copy-portal-invite-btn')) {
+            document.getElementById('copy-portal-invite-btn').onclick = async () => {
+              const val = document.getElementById('share-portal-url-input')?.value || FULLSTACK_APP_URL;
+              const inviteMsg = `Portal Ujian ${state.settings.schoolName || 'CBT Adaptif'}\nLink: ${val}\n\nLogin Siswa:\n• Username: NIS\n• Kata Sandi: NISN\n\nGunakan browser Chrome/Safari dari HP, tablet, atau komputer.`;
+              await copyPortalText(inviteMsg);
+              showToast('Pesan undangan beserta link & panduan login berhasil disalin!', 'success');
+            };
+          }
+          if (document.getElementById('export-full-backup-btn')) {
+            document.getElementById('export-full-backup-btn').onclick = () => {
+              const payload = {
+                exportedAt: new Date().toISOString(),
+                app: 'CBT Adaptif',
+                state
+              };
+              const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `cadangan_cbt_${new Date().toISOString().slice(0, 10)}.json`;
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              URL.revokeObjectURL(url);
+              showToast('File cadangan JSON berhasil diunduh.', 'success');
+            };
+          }
+          if (document.getElementById('import-full-backup-input')) {
+            document.getElementById('import-full-backup-input').onchange = (e) => {
+              const file = e.target.files && e.target.files[0];
+              if (!file) return;
+              const reader = new FileReader();
+              reader.onload = () => {
+                try {
+                  const raw = JSON.parse(String(reader.result || '{}'));
+                  const imported = raw && raw.state ? raw.state : raw;
+                  if (!imported || !Array.isArray(imported.users) || !Array.isArray(imported.packages)) {
+                    showToast('Format file cadangan JSON tidak valid.', 'error');
+                    return;
+                  }
+                  showConfirmModal({
+                    title: 'Pulihkan Data dari File Cadangan?',
+                    message: `File berisi ${imported.users.length} akun/siswa, ${imported.packages.length} paket, dan ${(imported.questions || []).length} soal. Data akan disinkronkan ke server ini.`,
+                    confirmLabel: 'Ya, Pulihkan Data',
+                    confirmTone: 'primary',
+                    onConfirm: async () => {
+                      const seed = createSeedData();
+                      state = {
+                        settings: { ...seed.settings, ...(imported.settings || {}) },
+                        users: imported.users,
+                        packages: imported.packages,
+                        questions: Array.isArray(imported.questions) ? imported.questions : [],
+                        sessions: Array.isArray(imported.sessions) ? imported.sessions : [],
+                        results: Array.isArray(imported.results) ? imported.results : [],
+                        broadcasts: Array.isArray(imported.broadcasts) ? imported.broadcasts : []
+                      };
+                      if (publicBootstrap.backendAvailable && authToken && authToken !== 'STATIC_LOCAL_SESSION' && stateHydratedAsAdminFull) {
+                        await pushAdminStateToServer();
+                      } else {
+                        saveState(true);
+                      }
+                      applyBrandingAndFavicon();
+                      showToast('Data cadangan berhasil dipulihkan dan disinkronkan ke server!', 'success', 5000);
+                      renderAdminPanel();
+                    }
+                  });
+                } catch {
+                  showToast('Gagal membaca file cadangan JSON.', 'error');
+                }
+              };
+              reader.readAsText(file);
+              e.target.value = '';
+            };
+          }
+
           if (document.getElementById('adm-cloud-signin')) {
             document.getElementById('adm-cloud-signin').onclick = async () => {
               if (!window.__cbtCloud) return;
@@ -9989,13 +11054,9 @@
                 const gUser = await window.__cbtCloud.signInWithGoogle();
                 if (gUser) {
                   if (gUser.isAdmin) {
-                    await window.__cbtCloud.syncWorkspaceSnapshot({
-                      settings: state.settings,
-                      packages: state.packages,
-                      questions: state.questions
-                    });
+                    await reconcileCloudDatabaseOnAdminReady('manual');
                   }
-                  showToast(`Cloud Sync aktif sebagai ${gUser.email}`, 'success');
+                  showToast(`Cloud Database aktif & terhubung sebagai ${gUser.email}`, 'success');
                   renderAdminContentOnly();
                 }
               } catch (err) {
@@ -10006,16 +11067,65 @@
           if (document.getElementById('adm-cloud-push-now')) {
             document.getElementById('adm-cloud-push-now').onclick = async () => {
               if (!window.__cbtCloud) return;
+              const btn = document.getElementById('adm-cloud-push-now');
+              const origHtml = btn ? btn.innerHTML : '';
+              if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1.5"></i> Menyinkronkan ke Cloud...';
+              }
               try {
                 const res = await window.__cbtCloud.syncWorkspaceSnapshot({
                   settings: state.settings,
                   packages: state.packages,
-                  questions: state.questions
+                  questions: state.questions,
+                  users: state.users
                 });
-                showToast(`Sinkronisasi Cloud berhasil: ${res.syncedPackages} paket & ${res.syncedQuestions} soal.`, 'success');
+                lastCloudSyncSignature = computeCloudSyncSignature();
+                showToast(`Cloud Database tersinkron: ${res.syncedMembers} akun/siswa, ${res.syncedPackages} paket & ${res.syncedQuestions} soal.`, 'success');
                 renderAdminContentOnly();
               } catch (err) {
                 showToast(err.message || 'Gagal sinkronisasi ke Cloud.', 'error');
+              } finally {
+                if (btn && document.body.contains(btn)) {
+                  btn.disabled = false;
+                  btn.innerHTML = origHtml;
+                }
+              }
+            };
+          }
+          if (document.getElementById('adm-cloud-pull-now')) {
+            document.getElementById('adm-cloud-pull-now').onclick = async () => {
+              if (!window.__cbtCloud) return;
+              const btn = document.getElementById('adm-cloud-pull-now');
+              const origHtml = btn ? btn.innerHTML : '';
+              if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1.5"></i> Memuat dari Cloud...';
+              }
+              try {
+                const pulled = await window.__cbtCloud.pullWorkspaceSnapshot();
+                if (!pulled.hasWorkspace) {
+                  showToast('Belum ada data tersimpan di Cloud Firestore. Klik "Kirim Data Server Ini ke Cloud" terlebih dahulu.', 'warning');
+                  return;
+                }
+                showConfirmModal({
+                  title: 'Muat Data dari Cloud Firestore ke Server Ini?',
+                  message: `Cloud berisi ${pulled.users.length} akun/siswa, ${pulled.packages.length} paket, dan ${pulled.questions.length} soal (TA ${pulled.settings?.academicYear || '-'}). Data di server ini akan diperbarui agar siswa langsung melihat data dari Cloud.`,
+                  confirmLabel: 'Ya, Muat dari Cloud',
+                  confirmTone: 'primary',
+                  onConfirm: async () => {
+                    await applyCloudPullIntoApp(pulled, { forceOverwrite: true, syncToServer: true });
+                    showToast('Data dari Cloud Firestore berhasil dimuat dan disinkronkan ke server!', 'success');
+                    renderAdminPanel();
+                  }
+                });
+              } catch (err) {
+                showToast(err.message || 'Gagal memuat data dari Cloud.', 'error');
+              } finally {
+                if (btn && document.body.contains(btn)) {
+                  btn.disabled = false;
+                  btn.innerHTML = origHtml;
+                }
               }
             };
           }
@@ -10065,8 +11175,6 @@
 
               <div class="p-6 overflow-y-auto flex-1 space-y-5 text-sm">
                 <div class="flex flex-wrap items-center gap-2">
-                  <span class="px-3 py-1 rounded-lg text-xs font-bold border ${getCategoryBadgeClass(stu.category)}">${esc(stu.category)}</span>
-                  <span class="px-3 py-1 rounded-lg text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 tabular-nums">Akomodasi Waktu: +${stu.extraTimePct}%</span>
                   <span class="px-3 py-1 rounded-lg text-xs font-bold ${(stu.statusSiswa || 'Aktif').toLowerCase() === 'aktif' ? 'bg-sky-50 text-sky-700 border border-sky-200' : 'bg-amber-50 text-amber-700 border border-amber-200'}">Status: ${esc(stu.statusSiswa || 'Aktif')}</span>
                 </div>
 
@@ -10160,7 +11268,7 @@
           <div class="p-6 border-b border-slate-100 flex items-center justify-between">
             <div>
               <h3 class="text-lg font-extrabold text-slate-900">${stu ? 'Edit Informasi Data Anak' : 'Tambah Data Siswa Baru'}</h3>
-              <p class="text-xs text-slate-500 mt-0.5">Lengkapi biodata, pembinaan wali kelas/BK, PIN, dan akomodasi CBT</p>
+              <p class="text-xs text-slate-500 mt-0.5">Lengkapi biodata, pembinaan wali kelas/BK, dan akses login CBT</p>
             </div>
             <button type="button" id="close-stu-modal" class="text-slate-400 hover:text-slate-700 p-1"><i class="fa-solid fa-xmark text-lg"></i></button>
           </div>
@@ -10255,21 +11363,7 @@
               </div>
             </div>
 
-            <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 grid grid-cols-2 sm:grid-cols-5 gap-3">
-              <div>
-                <label class="block text-xs font-bold text-slate-700 mb-1">Kategori CBT</label>
-                <select id="f-stu-cat" class="w-full px-2.5 py-2 rounded-xl border border-slate-200 text-xs bg-white font-semibold">
-                  ${['Saintek', 'Soshum', 'Remedial', 'Akomodasi Khusus'].map(c => `<option value="${c}" ${stu && stu.category === c ? 'selected' : ''}>${c}</option>`).join('')}
-                </select>
-              </div>
-              <div>
-                <label class="block text-xs font-bold text-slate-700 mb-1">+Waktu</label>
-                <select id="f-stu-time" class="w-full px-2.5 py-2 rounded-xl border border-slate-200 text-xs bg-white font-semibold">
-                  <option value="0" ${!stu || stu.extraTimePct === 0 ? 'selected' : ''}>+0%</option>
-                  <option value="25" ${stu && stu.extraTimePct === 25 ? 'selected' : ''}>+25%</option>
-                  <option value="50" ${stu && stu.extraTimePct === 50 ? 'selected' : ''}>+50%</option>
-                </select>
-              </div>
+            <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label class="block text-xs font-bold text-slate-700 mb-1">Username (Default NIS)</label>
                 <input id="f-stu-user" type="text" value="${esc(stu ? (stu.username || stu.nis) : '')}" placeholder="Otomatis NIS" class="w-full px-2.5 py-2 rounded-xl border border-slate-200 text-xs" />
@@ -10304,19 +11398,28 @@
         const nameInput = document.getElementById('f-stu-name');
         const fotoPreview = document.getElementById('f-stu-foto-preview');
 
-        let userTouched = Boolean(stu && stu.username);
-        let passTouched = Boolean(stu && stu.password);
-        let pinTouched = Boolean(stu && stu.pin);
-        userInput.addEventListener('input', () => { userTouched = userInput.value.trim().length > 0; });
-        passInput.addEventListener('input', () => { passTouched = passInput.value.trim().length > 0; });
-        pinInput.addEventListener('input', () => { pinTouched = pinInput.value.trim().length > 0; });
+        let userSynced = !stu || !stu.username || stu.username === stu.nis;
+        let passSynced = !stu || !stu.password || stu.password === stu.nisn || stu.password === '••••••';
+        let pinSynced = !stu || !stu.pin || stu.pin === stu.nisn || stu.pin === stu.password;
+        userInput.addEventListener('input', () => {
+          const val = userInput.value.trim();
+          userSynced = val.length === 0 || val === nisInput.value.trim();
+        });
+        passInput.addEventListener('input', () => {
+          const val = passInput.value.trim();
+          passSynced = val.length === 0 || val === nisnInput.value.trim();
+        });
+        pinInput.addEventListener('input', () => {
+          const val = pinInput.value.trim();
+          pinSynced = val.length === 0 || val === nisnInput.value.trim();
+        });
         nisInput.addEventListener('input', () => {
-          if (!userTouched) userInput.value = nisInput.value.trim();
+          if (userSynced) userInput.value = nisInput.value.trim();
         });
         nisnInput.addEventListener('input', () => {
           const val = nisnInput.value.trim();
-          if (!passTouched) passInput.value = val;
-          if (!pinTouched) pinInput.value = val;
+          if (passSynced) passInput.value = val;
+          if (pinSynced) pinInput.value = val;
         });
         const refreshFotoPreview = () => {
           if (!fotoPreview) return;
@@ -10340,12 +11443,14 @@
           const userVal = userInput.value.trim();
           const passVal = passInput.value.trim();
           const pinVal = pinInput.value.trim();
-          const effectivePin = pinVal || (passVal && passVal !== '••••••' ? passVal : '') || nisnVal;
+          const effectiveUser = userVal || nisVal;
+          const effectivePass = (passVal && passVal !== '••••••') ? passVal : (nisnVal || pinVal);
+          const effectivePin = pinVal || effectivePass || nisnVal;
           const payload = {
             nis: nisVal,
             nisn: nisnVal,
             noAbsen: document.getElementById('f-stu-absen').value.trim(),
-            name: nameInput.value.trim(),
+            name: nameInput.value.trim() || nisVal,
             className: document.getElementById('f-stu-class').value.trim(),
             tempatLahir: document.getElementById('f-stu-tmplahir').value.trim(),
             tanggalLahir: document.getElementById('f-stu-tgllahir').value.trim(),
@@ -10358,20 +11463,25 @@
             waliKelas: document.getElementById('f-stu-wali').value.trim(),
             guruBk: document.getElementById('f-stu-bk').value.trim(),
             tahunAjaran: document.getElementById('f-stu-ta').value.trim(),
-            category: document.getElementById('f-stu-cat').value,
-            extraTimePct: Number(document.getElementById('f-stu-time').value),
-            username: userVal || nisVal,
-            password: passVal || nisnVal || effectivePin,
-            newPassword: (passVal && passVal !== '••••••') ? passVal : '',
+            category: stu && stu.category ? stu.category : 'Saintek',
+            extraTimePct: stu ? (Number(stu.extraTimePct) || 0) : 0,
+            username: effectiveUser,
+            password: effectivePass,
+            newPassword: (passVal && passVal !== '••••••') ? passVal : (stu && stu.nisn !== nisnVal && nisnVal ? nisnVal : ''),
             pin: effectivePin
           };
           if (stu) {
             Object.assign(stu, payload);
+            if (!hasUserRole(stu, 'student')) {
+              stu.roles = normalizeUserRoles([...getUserRoles(stu), 'student']);
+              stu.role = stu.roles[0];
+            }
             showToast(`Data anak "${stu.name}" berhasil diperbarui.`, 'success');
           } else {
             state.users.push({
               id: uid('stu'),
               role: 'student',
+              roles: ['student'],
               assignedPackages: ['pkg_akm'],
               ...payload
             });
@@ -10451,12 +11561,14 @@
             const idx = headers.indexOf(a);
             if (idx >= 0) return idx;
           }
-          return headers.length >= 15 ? fallbackIdx : -1;
+          if (fallbackIdx >= 0 && headers.length >= 15) return fallbackIdx;
+          if (fallbackIdx >= 0 && fallbackIdx <= 1 && headers.length <= 3) return fallbackIdx;
+          return -1;
         };
 
         const idxMap = {
-          nis: findCol(['nis'], 0),
-          nisn: findCol(['nisn'], 1),
+          nis: findCol(['nis', 'username', 'userid'], 0),
+          nisn: findCol(['nisn', 'katasandi', 'password', 'sandi'], 1),
           name: findCol(['nama', 'namalengkap', 'namasiswa'], 2),
           className: findCol(['kelas', 'rombel'], 3),
           noAbsen: findCol(['noabsen', 'absen', 'nomorabsen'], 4),
@@ -10485,12 +11597,15 @@
           const cols = cleanRows[i];
           const getVal = (colIdx, def = '') => (colIdx >= 0 && colIdx < cols.length ? (cols[colIdx] || '').trim() : def);
 
-          const name = getVal(idxMap.name) || getVal(2);
-          if (!name) continue;
+          const rawNis = getVal(idxMap.nis) || getVal(0);
+          const rawNisn = getVal(idxMap.nisn) || getVal(1);
+          const rawName = getVal(idxMap.name) || (headers.length >= 3 ? getVal(2) : '');
+          if (!rawNis && !rawName) continue;
 
-          const nis = getVal(idxMap.nis) || getVal(0) || String(24010 + i);
-          const nisn = getVal(idxMap.nisn) || getVal(1) || ('0081234' + (510 + i));
-          const className = getVal(idxMap.className) || getVal(3) || 'XII IPA 1';
+          const nis = rawNis || String(24010 + i);
+          const nisn = rawNisn || ('0081234' + (510 + i));
+          const name = rawName || nis;
+          const className = getVal(idxMap.className) || (headers.length >= 4 ? getVal(3) : '') || 'XII IPA 1';
           const noAbsen = getVal(idxMap.noAbsen);
           const tempatLahir = getVal(idxMap.tempatLahir);
           const tanggalLahir = getVal(idxMap.tanggalLahir);
@@ -10505,15 +11620,15 @@
           const waliKelas = getVal(idxMap.waliKelas);
           const guruBk = getVal(idxMap.guruBk);
           const tahunAjaran = getVal(idxMap.tahunAjaran) || state.settings.academicYear;
-          const pin = getVal(idxMap.pin) || nisn;
+          const username = getVal(idxMap.username) || nis;
+          const password = getVal(idxMap.password) || nisn || getVal(idxMap.pin);
+          const pin = getVal(idxMap.pin) || password || nisn;
 
           let category = getVal(idxMap.category);
           if (!category) {
             category = /ips/i.test(className) ? 'Soshum' : 'Saintek';
           }
           const extraTimePct = Number(String(getVal(idxMap.extraTimePct, '0')).replace(/[^0-9]/g, '')) || 0;
-          const username = getVal(idxMap.username) || nis;
-          const password = getVal(idxMap.password) || nisn || pin;
 
           const existing = state.users.find(u => hasUserRole(u, 'student') && u.nis === nis);
           const record = {
@@ -10743,7 +11858,7 @@
         const distinctClasses = getDistinctStudentClasses();
         const allStudents = state.users.filter(u => hasUserRole(u, 'student')).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
         const curShowKey = pkg && pkg.showKey ? (pkg.showKey === true ? 'show' : (pkg.showKey === false ? 'hide' : pkg.showKey)) : 'inherit';
-        const curTargetMode = (pkg && pkg.targetMode) || 'MANUAL';
+        const curTargetMode = pkg ? (pkg.targetMode || 'MANUAL') : 'ALL';
         const curTargetClasses = Array.isArray(pkg && pkg.targetClasses) ? pkg.targetClasses : [];
         const curTargetStudents = Array.isArray(pkg && pkg.targetStudentIds) ? pkg.targetStudentIds : [];
         const extraClasses = curTargetClasses.filter(c => !distinctClasses.includes(c));
@@ -10920,6 +12035,11 @@
             .filter(Boolean);
           const checkedCls = Array.from(document.querySelectorAll('input[name="pkg_target_cls"]:checked')).map(el => el.value);
           const checkedStus = Array.from(document.querySelectorAll('input[name="pkg_target_stu"]:checked')).map(el => el.value);
+          const mergedCls = Array.from(new Set([...checkedCls, ...extraCls]));
+          if (chosenMode === 'CUSTOM' && mergedCls.length === 0 && checkedStus.length === 0) {
+            showToast('Pilih minimal 1 kelas atau 1 siswa pada Target Khusus, atau ubah ke Semua Siswa.', 'warning', 4500);
+            return;
+          }
 
           const payload = {
             title: document.getElementById('f-pkg-title').value.trim(),
@@ -10934,7 +12054,7 @@
             launched: document.getElementById('f-pkg-launched').value === 'true',
             showKey: document.getElementById('f-pkg-showkey').value,
             targetMode: chosenMode,
-            targetClasses: chosenMode === 'CUSTOM' ? Array.from(new Set([...checkedCls, ...extraCls])) : [],
+            targetClasses: chosenMode === 'CUSTOM' ? mergedCls : [],
             targetStudentIds: chosenMode === 'CUSTOM' ? checkedStus : []
           };
           if (pkg) {
@@ -10943,9 +12063,9 @@
           } else {
             state.packages.push({ id: uid('pkg'), ...payload });
             uiState.bankLaunchFilter = 'ALL';
-            showToast('Paket soal baru ditambahkan. Tambahkan butir soal agar siap diluncurkan.', 'success', 4500);
+            showToast('Paket soal baru ditambahkan. Tambahkan butir soal agar siap diluncurkan ke siswa.', 'success', 4500);
           }
-          saveState();
+          saveState(true);
           closeModal();
           renderAdminContentOnly();
         };
@@ -11338,7 +12458,7 @@
             state.questions.push(qObj);
             showToast('Butir soal baru ditambahkan.', 'success');
           }
-          saveState();
+          saveState(true);
           renderAdminContentOnly();
           if (typeof onReturnCallback === 'function') onReturnCallback();
           else closeModal();
@@ -11757,18 +12877,40 @@
 
         document.getElementById('close-bc-modal').onclick = closeModal;
         document.getElementById('cancel-bc-modal').onclick = closeModal;
-        document.getElementById('bc-form').onsubmit = (e) => {
+        document.getElementById('bc-form').onsubmit = async (e) => {
           e.preventDefault();
           const msg = document.getElementById('bc-msg-input').value.trim();
           if (!msg) return;
-          if (!Array.isArray(state.broadcasts)) state.broadcasts = [];
-          state.broadcasts.push({
+          const bcItem = {
             id: uid('bc'),
             targetId,
             message: msg,
             createdAt: new Date().toISOString()
-          });
-          saveState();
+          };
+          if (publicBootstrap.backendAvailable && authToken && authToken !== 'STATIC_LOCAL_SESSION') {
+            try {
+              const resp = await apiFetch('/api/admin/broadcasts', {
+                method: 'POST',
+                body: JSON.stringify(bcItem)
+              });
+              if (Array.isArray(resp.broadcasts)) {
+                state.broadcasts = resp.broadcasts;
+              } else {
+                if (!Array.isArray(state.broadcasts)) state.broadcasts = [];
+                state.broadcasts.push(resp.broadcast || bcItem);
+              }
+              if (resp.version) lastKnownServerVersion = String(resp.version);
+              closeModal();
+              showToast('Pesan broadcast dikirim ke layar ujian siswa.', 'success');
+              return;
+            } catch (err) {
+              showToast(err.message || 'Gagal mengirim pesan broadcast.', 'error');
+              return;
+            }
+          }
+          if (!Array.isArray(state.broadcasts)) state.broadcasts = [];
+          state.broadcasts.push(bcItem);
+          saveState(true);
           closeModal();
           showToast('Pesan broadcast dikirim ke layar ujian siswa.', 'success');
         };
@@ -12093,6 +13235,7 @@
         document.getElementById('edit-res-form').onsubmit = (e) => {
           e.preventDefault();
           res.score = Math.max(0, Math.min(100, Number(document.getElementById('f-res-score').value) || 0));
+          res.editedAt = new Date().toISOString();
           saveState();
           closeModal();
           showToast('Nilai berhasil diperbarui.', 'success');
@@ -12232,12 +13375,12 @@
           <form id="acc-crud-form" class="p-6 space-y-4 overflow-y-auto flex-1">
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label class="block text-xs font-bold text-slate-700 mb-1">Username Login *</label>
-                <input id="f-acc-user" type="text" value="${esc(existing ? existing.username : '')}" placeholder="Contoh: guru_ipa / 24001" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/30" required />
+                <label id="f-acc-user-label" class="block text-xs font-bold text-slate-700 mb-1">${startHasStu && !startHasStf ? 'Username (NIS Siswa) *' : 'Username Login *'}</label>
+                <input id="f-acc-user" type="text" value="${esc(existing ? (startHasStu && !startHasStf ? (existing.username || existing.nis || '') : existing.username) : '')}" placeholder="${startHasStu && !startHasStf ? 'Masukkan NIS siswa (cth: 24001)' : 'Contoh: guru_ipa / 24001'}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/30" required />
               </div>
               <div>
-                <label class="block text-xs font-bold text-slate-700 mb-1">${existing ? 'Kata Sandi Baru (Opsional)' : 'Kata Sandi *'}</label>
-                <input id="f-acc-pass" type="text" value="${esc(existing && startHasStu && !startHasStf ? (existing.pin || (existing.password && existing.password !== '••••••' ? existing.password : '')) : '')}" placeholder="${existing ? 'Kosongkan jika tidak diubah' : 'Minimal 3 karakter...'}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/30" ${existing ? '' : 'minlength="3" required'} />
+                <label id="f-acc-pass-label" class="block text-xs font-bold text-slate-700 mb-1">${existing ? (startHasStu && !startHasStf ? 'Kata Sandi / NISN (Opsional)' : 'Kata Sandi Baru (Opsional)') : (startHasStu && !startHasStf ? 'Kata Sandi (NISN Siswa) *' : 'Kata Sandi *')}</label>
+                <input id="f-acc-pass" type="text" value="${esc(existing && startHasStu && !startHasStf ? (existing.pin || (existing.password && existing.password !== '••••••' ? existing.password : '') || existing.nisn || '') : '')}" placeholder="${existing ? 'Kosongkan jika tidak diubah' : (startHasStu && !startHasStf ? 'Masukkan NISN siswa (cth: 0081234501)' : 'Minimal 3 karakter...')}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/30" ${existing ? '' : 'minlength="3" required'} />
               </div>
             </div>
 
@@ -12320,22 +13463,6 @@
                       <input id="f-acc-class" type="text" value="${esc(existing && startHasStu ? existing.className : 'XII IPA 1')}" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white" />
                     </div>
                   </div>
-                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label class="block text-xs font-bold text-slate-700 mb-1">Kategori CBT</label>
-                      <select id="f-acc-cat" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white font-semibold">
-                        ${['Saintek', 'Soshum', 'Remedial', 'Akomodasi Khusus'].map(c => `<option value="${c}" ${existing && existing.category === c ? 'selected' : ''}>${c}</option>`).join('')}
-                      </select>
-                    </div>
-                    <div>
-                      <label class="block text-xs font-bold text-slate-700 mb-1">Akomodasi Tambahan Waktu</label>
-                      <select id="f-acc-extra" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white font-semibold">
-                        <option value="0" ${!existing || Number(existing.extraTimePct) === 0 ? 'selected' : ''}>+0% (Reguler)</option>
-                        <option value="25" ${existing && Number(existing.extraTimePct) === 25 ? 'selected' : ''}>+25%</option>
-                        <option value="50" ${existing && Number(existing.extraTimePct) === 50 ? 'selected' : ''}>+50%</option>
-                      </select>
-                    </div>
-                  </div>
                 </div>
               </div>
             </details>
@@ -12354,10 +13481,17 @@
         const roleDescEl = document.getElementById('f-acc-role-desc');
         const staffBox = document.getElementById('f-acc-staff-fields');
         const stuBox = document.getElementById('f-acc-student-fields');
+        const userLabel = document.getElementById('f-acc-user-label');
+        const passLabel = document.getElementById('f-acc-pass-label');
         const userInput = document.getElementById('f-acc-user');
         const passInput = document.getElementById('f-acc-pass');
+        const nisInput = document.getElementById('f-acc-nis');
+        const nisnInput = document.getElementById('f-acc-nisn');
         const titleInput = document.getElementById('f-acc-title');
         if (!existing && userInput) setTimeout(() => userInput.focus(), 30);
+
+        let nisSynced = !existing || !existing.nis || existing.nis === '-' || existing.nis === existing.username;
+        let nisnSynced = !existing || !existing.nisn || existing.nisn === '-' || existing.nisn === (existing.pin || existing.password || '');
 
         const getPickedRoles = () => {
           const picked = roleChks.filter(c => c.checked).map(c => c.value);
@@ -12369,6 +13503,7 @@
           const roles = getPickedRoles();
           const hasStf = roles.some(r => r !== 'student');
           const hasStu = roles.includes('student');
+          const isPureStu = hasStu && !hasStf;
           roleCountEl.textContent = roles.length > 0 ? `${roles.length} peran aktif` : 'Belum ada peran dipilih';
 
           if (roles.length === 0) {
@@ -12378,8 +13513,26 @@
           } else if (roles.length > 1) {
             const menuCnt = getAllowedMenuIdsForUser(roles).length;
             roleDescEl.innerHTML = `<strong>Kombinasi Staf (${roles.length} Peran):</strong> ${esc(formatUserRolesText(roles, false))} — gabungan ${menuCnt} menu panel kontrol.`;
+          } else if (isPureStu) {
+            roleDescEl.innerHTML = '<strong>Akun Siswa:</strong> Username menggunakan <strong>NIS</strong> dan Kata Sandi menggunakan <strong>NISN</strong>.';
           } else {
             roleDescEl.textContent = getRoleMeta(roles[0]).desc;
+          }
+
+          if (userLabel) userLabel.textContent = isPureStu ? 'Username (NIS Siswa) *' : 'Username Login *';
+          if (passLabel) {
+            passLabel.textContent = existing
+              ? (isPureStu ? 'Kata Sandi / NISN (Opsional)' : 'Kata Sandi Baru (Opsional)')
+              : (isPureStu ? 'Kata Sandi (NISN Siswa) *' : 'Kata Sandi *');
+          }
+          userInput.placeholder = isPureStu ? 'Masukkan NIS siswa (cth: 24001)' : 'Contoh: guru_ipa / 24001';
+          passInput.placeholder = existing
+            ? 'Kosongkan jika tidak diubah'
+            : (isPureStu ? 'Masukkan NISN siswa (cth: 0081234501)' : 'Minimal 3 karakter...');
+
+          if (isPureStu) {
+            if (nisSynced && !nisInput.value.trim() && userInput.value.trim()) nisInput.value = userInput.value.trim();
+            if (nisnSynced && !nisnInput.value.trim() && passInput.value.trim()) nisnInput.value = passInput.value.trim();
           }
 
           staffBox.classList.toggle('hidden', !hasStf);
@@ -12389,6 +13542,37 @@
             titleInput.value = formatUserRolesText(roles.filter(r => r !== 'student'), false);
           }
         };
+
+        userInput.addEventListener('input', () => {
+          const roles = getPickedRoles();
+          if (roles.includes('student') && !roles.some(r => r !== 'student') && nisSynced) {
+            nisInput.value = userInput.value.trim();
+          }
+        });
+        passInput.addEventListener('input', () => {
+          const roles = getPickedRoles();
+          if (roles.includes('student') && !roles.some(r => r !== 'student') && nisnSynced) {
+            nisnInput.value = passInput.value.trim();
+          }
+        });
+        nisInput.addEventListener('input', () => {
+          const val = nisInput.value.trim();
+          nisSynced = val.length === 0 || val === userInput.value.trim();
+          const roles = getPickedRoles();
+          if (roles.includes('student') && !roles.some(r => r !== 'student') && val) {
+            userInput.value = val;
+            nisSynced = true;
+          }
+        });
+        nisnInput.addEventListener('input', () => {
+          const val = nisnInput.value.trim();
+          nisnSynced = val.length === 0 || val === passInput.value.trim();
+          const roles = getPickedRoles();
+          if (roles.includes('student') && !roles.some(r => r !== 'student') && val) {
+            passInput.value = val;
+            nisnSynced = true;
+          }
+        });
         titleInput.addEventListener('input', () => { titleInput.dataset.userEdited = '1'; });
         syncRoleUi();
         roleChks.forEach(c => { c.onchange = syncRoleUi; });
@@ -12412,9 +13596,12 @@
           const primaryRole = roles[0];
           const hasStf = roles.some(r => r !== 'student');
           const hasStu = roles.includes('student');
+          const isPureStu = hasStu && !hasStf;
           const primaryMeta = getRoleMeta(primaryRole);
 
-          const usernameVal = userInput.value.trim();
+          const rawNisField = nisInput.value.trim();
+          const rawNisnField = nisnInput.value.trim();
+          const usernameVal = (isPureStu && !userInput.value.trim() ? rawNisField : userInput.value.trim());
           const rawNameVal = document.getElementById('f-acc-name').value.trim();
           const nameVal = rawNameVal || usernameVal;
           const passVal = passInput.value.trim();
@@ -12423,32 +13610,32 @@
             : document.getElementById('f-acc-status').value;
 
           if (!usernameVal) {
-            showToast('Username login wajib diisi.', 'warning');
+            showToast(isPureStu ? 'Username (NIS) wajib diisi.' : 'Username login wajib diisi.', 'warning');
             return;
           }
           if (state.users.some(u => u.id !== (existing?.id || '') && (u.username || '').toLowerCase() === usernameVal.toLowerCase())) {
             showToast(`Username "@${usernameVal}" sudah dipakai akun lain.`, 'error');
             return;
           }
-          if (!existing && !passVal) {
-            showToast('Kata sandi wajib diisi.', 'warning');
+          if (!existing && !passVal && (!isPureStu || !rawNisnField)) {
+            showToast(isPureStu ? 'Kata sandi (NISN) wajib diisi.' : 'Kata sandi wajib diisi.', 'warning');
             return;
           }
           if (passVal && passVal !== '••••••' && passVal.length < 3) {
-            showToast('Kata sandi minimal 3 karakter.', 'warning');
+            showToast(isPureStu ? 'Kata sandi (NISN) minimal 3 karakter.' : 'Kata sandi minimal 3 karakter.', 'warning');
             return;
           }
 
           const emailVal = document.getElementById('f-acc-email').value.trim();
           const hpVal = document.getElementById('f-acc-hp').value.trim();
-          const nisVal = hasStu ? (document.getElementById('f-acc-nis').value.trim() || usernameVal) : '-';
-          const nisnVal = hasStu ? (document.getElementById('f-acc-nisn').value.trim() || passVal || nisVal) : '-';
+          const nisVal = hasStu ? (rawNisField || usernameVal) : '-';
+          const nisnVal = hasStu ? (rawNisnField || (passVal && passVal !== '••••••' ? passVal : '') || nisVal) : '-';
           const stuClassVal = document.getElementById('f-acc-class').value.trim() || 'XII IPA 1';
           const titleVal = document.getElementById('f-acc-title').value.trim() || formatUserRolesText(roles, false);
-          const catVal = hasStu ? document.getElementById('f-acc-cat').value : primaryMeta.shortLabel;
-          const extraVal = hasStu ? (Number(document.getElementById('f-acc-extra').value) || 0) : 0;
+          const catVal = existing && existing.category ? existing.category : (hasStu ? 'Saintek' : primaryMeta.shortLabel);
+          const extraVal = existing ? (Number(existing.extraTimePct) || 0) : 0;
           const finalClassName = hasStu ? stuClassVal : titleVal;
-          const effectivePw = (passVal && passVal !== '••••••') ? passVal : ((!existing && hasStu && !hasStf) ? nisnVal : '');
+          const effectivePw = (passVal && passVal !== '••••••') ? passVal : ((!existing && isPureStu) ? nisnVal : '');
 
           if (existing) {
             existing.roles = roles;
@@ -12494,7 +13681,7 @@
               noHp: hpVal,
               category: catVal,
               extraTimePct: extraVal,
-              assignedPackages: hasStu ? [catVal === 'Soshum' ? 'pkg_soshum' : 'pkg_saintek', 'pkg_akm'] : []
+              assignedPackages: hasStu ? ['pkg_akm'] : []
             });
           }
 
@@ -13425,7 +14612,7 @@
                 <th>Kelas / Absen</th>
                 <th>L/P &amp; TTL</th>
                 <th>Wali Kelas &amp; BK</th>
-                <th>Status &amp; Akomodasi</th>
+                <th>Status &amp; Tahun Ajaran</th>
               </tr>
             </thead>
             <tbody>
@@ -13437,7 +14624,7 @@
                   <td>${esc(s.className)}<br/>Absen: ${esc(s.noAbsen || '-')}</td>
                   <td>${esc(s.jenisKelamin || '-')}<br/>${esc(s.tempatLahir || '-')}, ${esc(s.tanggalLahir || '-')}</td>
                   <td>Wali: ${esc(s.waliKelas || '-')}<br/>BK: ${esc(s.guruBk || '-')}</td>
-                  <td>${esc(s.statusSiswa || 'Aktif')}<br/>${esc(s.category)} (+${s.extraTimePct}%)</td>
+                  <td>${esc(s.statusSiswa || 'Aktif')}<br/>${esc(s.tahunAjaran || state.settings.academicYear)}</td>
                 </tr>
               `).join('')}
             </tbody>
@@ -13569,7 +14756,7 @@
             <tbody>
               <tr><th style="width:180px;">Nama Peserta</th><td>${esc(stu ? stu.name : 'Siswa')}</td></tr>
               <tr><th>NIS / NISN</th><td>${esc(stu ? stu.nis : '-')} / ${esc(stu ? stu.nisn : '-')}</td></tr>
-              <tr><th>Kelas / Kategori</th><td>${esc(stu ? stu.className : '-')} · ${esc(stu ? stu.category : '-')} (+${stu ? stu.extraTimePct : 0}% waktu)</td></tr>
+              <tr><th>Kelas</th><td>${esc(stu ? stu.className : '-')}</td></tr>
               <tr><th>Mata Pelajaran</th><td><strong>${esc(subjLabel)}</strong></td></tr>
               <tr><th>Paket Ujian</th><td>${esc(pkg ? pkg.title : res.packageTitle)}</td></tr>
               <tr><th>Waktu Pengumpulan</th><td>${formatDateTime(res.submittedAt)}</td></tr>
@@ -13602,7 +14789,6 @@
                   ${hasStu ? `<div><strong>NIS / NISN:</strong> ${esc(u.nis)} / ${esc(u.nisn)}</div>` : ''}
                   <div><strong>Username:</strong> <code>${esc(u.username)}</code></div>
                   <div><strong>Kata Sandi / PIN:</strong> <code>${esc(pwText)}</code></div>
-                  ${hasStu ? `<div><strong>Kategori:</strong> ${esc(u.category)} (+${u.extraTimePct}% Waktu)</div>` : ''}
                 </div>
               `;
             }).join('')}
@@ -13633,6 +14819,7 @@
           stopExamTimers();
           uiState.exam = null;
           document.body.classList.remove('exam-active-lock');
+          persistAuthSession();
           if (uiState.pkgPreview) {
             renderPackagePreviewExamView();
           } else {
@@ -13643,6 +14830,7 @@
         stopPkgPreviewTimer();
         uiState.pkgPreview = null;
         document.body.classList.toggle('exam-active-lock', Boolean(uiState.exam));
+        persistAuthSession();
         if (uiState.exam) {
           renderExamView();
         } else {
@@ -13650,11 +14838,77 @@
         }
       }
 
+      async function restoreSessionFromStorage() {
+        const savedToken = readSessionStorage(SESSION_TOKEN_STORAGE_KEY);
+        if (!savedToken || savedToken === 'STATIC_LOCAL_SESSION') {
+          if (savedToken === 'STATIC_LOCAL_SESSION' && publicBootstrap.backendAvailable) {
+            clearPersistedAuthSession();
+          }
+          return false;
+        }
+        if (!publicBootstrap.backendAvailable) return false;
+
+        authToken = savedToken;
+        const savedPortal = readSessionStorage(SESSION_PORTAL_STORAGE_KEY);
+        if (savedPortal === 'staff' || savedPortal === 'student' || savedPortal === 'auto') {
+          uiState.portalMode = savedPortal;
+        }
+        const savedAdminTab = readSessionStorage(SESSION_ADMIN_TAB_KEY);
+        if (savedAdminTab) uiState.adminTab = savedAdminTab;
+        const savedStudentTab = readSessionStorage(SESSION_STUDENT_TAB_KEY);
+        if (savedStudentTab) uiState.studentTab = savedStudentTab;
+
+        try {
+          const meRes = await apiFetch('/api/auth/me');
+          if (!meRes || !meRes.user) {
+            authToken = null;
+            clearPersistedAuthSession();
+            return false;
+          }
+          currentUser = meRes.user;
+          currentUserId = meRes.user.id;
+
+          const canStaff = isUserStaff(currentUser);
+          const hasStu = hasUserRole(currentUser, 'student');
+          const wantStudentPortal = hasStu && (!canStaff || uiState.portalMode === 'student');
+
+          if (!wantStudentPortal && canStaff) {
+            await fetchAdminStateFromServer();
+          } else if (hasStu) {
+            await fetchStudentPortalFromServer();
+            const submittedPkgIds = new Set((state.results || []).map(r => r.packageId));
+            const activeSess = (state.sessions || []).find(s =>
+              (s.status === 'Sedang Ujian' || s.status === 'Terkunci') && !submittedPkgIds.has(s.packageId)
+            );
+            if (activeSess) {
+              try {
+                const resumeData = await apiFetch(`/api/student/exam/resume/${encodeURIComponent(activeSess.packageId)}`);
+                if (resumeData && Array.isArray(resumeData.questions) && resumeData.questions.length > 0) {
+                  beginExamFromServer(activeSess.packageId, resumeData);
+                  return true;
+                }
+              } catch {}
+            }
+          }
+          persistAuthSession();
+          return true;
+        } catch (err) {
+          if (err && err.status === 401) {
+            authToken = null;
+            clearPersistedAuthSession();
+          }
+          return false;
+        }
+      }
+
       (async function initApp() {
         applyBrandingAndFavicon();
         await fetchPublicBootstrap();
+        await restoreSessionFromStorage();
         startLiveSyncPolling();
-        renderApp();
+        if (!uiState.exam) {
+          renderApp();
+        }
       })();
     })();
   </script>

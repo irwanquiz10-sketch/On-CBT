@@ -15,6 +15,8 @@ export interface SeedSettings {
   faviconUrl: string;
   showDemoQuickAccess?: boolean;
   subjects?: string[];
+  settingsUpdatedAt?: string;
+  cloudSyncVersion?: string;
 }
 
 export const DEFAULT_SUBJECTS: string[] = [

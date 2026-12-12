@@ -61,7 +61,7 @@ export interface FirestoreErrorInfo {
 const BOOTSTRAPPED_ADMIN_EMAIL = 'irwanquiz10@gmail.com';
 const DEFAULT_WORKSPACE_ID = 'default_school';
 const ALLOWED_ROLES = new Set(['admin', 'guru', 'proktor', 'pengawas', 'student']);
-const ALLOWED_Q_TYPES = new Set(['PG_SINGLE', 'PG_COMPLEX', 'TRUE_FALSE', 'MATCHING', 'ANALYTICAL']);
+const ALLOWED_Q_TYPES = new Set(['PG_SINGLE', 'PG_COMPLEX', 'TRUE_FALSE', 'MATCHING', 'ANALYTICAL', 'SHORT_ANSWER', 'ESSAY']);
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -174,11 +174,14 @@ export interface CloudExamResultRecord {
 export interface CloudWorkspacePullResult {
   hasWorkspace: boolean;
   workspaceUpdatedAtMs: number;
+  dataUpdatedAtMs: number;
   syncVersion: string;
   settings: Record<string, any> | null;
   packages: Array<Record<string, any>>;
   questions: Array<Record<string, any>>;
   users: Array<Record<string, any>>;
+  results: Array<Record<string, any>>;
+  broadcasts: Array<Record<string, any>>;
 }
 
 export interface CloudSnapshotState {
@@ -237,10 +240,14 @@ class CbtFirebaseCloudService {
   private existingPkgIds = new Set<string>();
   private existingQuestionIds = new Set<string>();
   private existingMemberIds = new Set<string>();
+  private existingResultIds = new Set<string>();
+  private existingBroadcastIds = new Set<string>();
   private lastSyncedWsJson = '';
   private lastSyncedPkgJson = new Map<string, string>();
   private lastSyncedQuestionJson = new Map<string, string>();
   private lastSyncedMemberJson = new Map<string, string>();
+  private lastSyncedResultJson = new Map<string, string>();
+  private lastSyncedBroadcastJson = new Map<string, string>();
   private cloudOpQueue: Promise<unknown> = Promise.resolve();
 
   private enqueueCloudOp<T>(task: () => Promise<T>): Promise<T> {
@@ -388,10 +395,14 @@ class CbtFirebaseCloudService {
     this.existingPkgIds.clear();
     this.existingQuestionIds.clear();
     this.existingMemberIds.clear();
+    this.existingResultIds.clear();
+    this.existingBroadcastIds.clear();
     this.lastSyncedWsJson = '';
     this.lastSyncedPkgJson.clear();
     this.lastSyncedQuestionJson.clear();
     this.lastSyncedMemberJson.clear();
+    this.lastSyncedResultJson.clear();
+    this.lastSyncedBroadcastJson.clear();
     this.lastPushedSyncVersion = '';
   }
 
@@ -632,16 +643,36 @@ class CbtFirebaseCloudService {
   }
 
   async signInWithGoogle(): Promise<CloudSnapshotState['user']> {
-    const cred = await signInWithPopup(auth, googleAuthProvider);
-    this.currentUser = cred.user;
-    if (cred.user && cred.user.emailVerified) {
-      await this.ensureUserDocs(cred.user);
-      this.isAdmin = await this.checkAdminPrivilege(cred.user);
-      this.cloudReachable = true;
+    try {
+      const cred = await signInWithPopup(auth, googleAuthProvider);
+      this.currentUser = cred.user;
+      if (cred.user && cred.user.emailVerified) {
+        await this.ensureUserDocs(cred.user);
+        this.isAdmin = await this.checkAdminPrivilege(cred.user);
+        this.cloudReachable = true;
+      }
+      this.authReady = true;
+      this.notify();
+      return this.getSnapshot().user;
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      const host = typeof window !== 'undefined' ? window.location.hostname : '';
+      if (code === 'auth/unauthorized-domain') {
+        throw new Error(
+          `Domain (${host || 'deploy ini'}) belum didaftarkan di Firebase Console > Authentication > Settings > Authorized domains. Tambahkan domain ini terlebih dahulu setelah deploy.`
+        );
+      }
+      if (code === 'auth/popup-blocked') {
+        throw new Error('Pop-up login Google diblokir oleh browser. Izinkan pop-up untuk situs ini lalu coba lagi.');
+      }
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        throw new Error('Proses masuk Google dibatalkan sebelum selesai.');
+      }
+      if (code === 'auth/network-request-failed') {
+        throw new Error('Koneksi ke layanan autentikasi Google gagal. Periksa jaringan internet Anda.');
+      }
+      throw err;
     }
-    this.authReady = true;
-    this.notify();
-    return this.getSnapshot().user;
   }
 
   async signOutGoogle(): Promise<void> {
@@ -705,10 +736,81 @@ class CbtFirebaseCloudService {
     }
   }
 
+  private encodeTokenMapEntries(
+    rawMap: unknown,
+    maxItems: number,
+    maxKeyLen: number,
+    maxEntryLen: number,
+    sanitizeKeyAsId = false
+  ): string[] {
+    if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return [];
+    const entries: string[] = [];
+    const seenKeys = new Set<string>();
+    const pairs = Object.entries(rawMap as Record<string, unknown>).sort(([a], [b]) =>
+      a.localeCompare(b)
+    );
+    for (const [rawKey, rawTok] of pairs) {
+      if (entries.length >= maxItems) break;
+      const key = sanitizeKeyAsId
+        ? sanitizeId(String(rawKey || ''), '')
+        : clampStr(String(rawKey || '').replace(/\s+/g, ' ').trim(), maxKeyLen);
+      const tok = clampStr(String(rawTok || '').trim().toUpperCase(), 40);
+      if (!key || !tok) continue;
+      const dedupeKey = sanitizeKeyAsId ? key : key.toLowerCase();
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      const serialized = JSON.stringify([key, tok]);
+      if (serialized.length <= maxEntryLen) {
+        entries.push(serialized);
+      }
+    }
+    return entries;
+  }
+
+  private decodeTokenMapEntries(rawEntries: unknown, sanitizeKeyAsId = false): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (!Array.isArray(rawEntries)) return out;
+    for (const item of rawEntries) {
+      if (typeof item !== 'string' || !item) continue;
+      let key = '';
+      let tok = '';
+      if (item.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(item);
+          if (Array.isArray(parsed) && parsed.length >= 2) {
+            key = String(parsed[0] || '');
+            tok = String(parsed[1] || '');
+          }
+        } catch {
+          // ignore malformed entry
+        }
+      } else if (item.includes('::')) {
+        const idx = item.lastIndexOf('::');
+        key = item.slice(0, idx);
+        tok = item.slice(idx + 2);
+      }
+      const cleanKey = sanitizeKeyAsId
+        ? sanitizeId(key, '')
+        : key.replace(/\s+/g, ' ').trim().slice(0, 80);
+      const cleanTok = tok.trim().toUpperCase().slice(0, 40);
+      if (cleanKey && cleanTok) {
+        out[cleanKey] = cleanTok;
+      }
+    }
+    return out;
+  }
+
   private normalizePackageForFirestore(pkg: Record<string, any>, idx: number, ownerUid: string) {
     const pkgId = sanitizeId(String(pkg.id || ''), `pkg_${idx}`);
-    const tokenMode = pkg.tokenMode === 'custom' ? 'custom' : 'global';
+    const tokenMode =
+      pkg.tokenMode === 'custom' || pkg.tokenMode === 'per_target' ? pkg.tokenMode : 'global';
     const targetMode = pkg.targetMode === 'ALL' || pkg.targetMode === 'CUSTOM' ? pkg.targetMode : 'MANUAL';
+    const showKeyMode: 'inherit' | 'show' | 'hide' =
+      pkg.showKey === 'show' || pkg.showKey === true
+        ? 'show'
+        : pkg.showKey === 'hide' || pkg.showKey === false
+          ? 'hide'
+          : 'inherit';
     const targetClasses = (Array.isArray(pkg.targetClasses) ? pkg.targetClasses : [])
       .map((c) => clampStr(String(c || '').trim(), 80))
       .filter(Boolean)
@@ -717,6 +819,20 @@ class CbtFirebaseCloudService {
       .map((id) => sanitizeId(String(id || ''), ''))
       .filter(Boolean)
       .slice(0, 500);
+    const targetClassTokenEntries = this.encodeTokenMapEntries(
+      pkg.targetClassTokens,
+      100,
+      80,
+      160,
+      false
+    );
+    const targetStudentTokenEntries = this.encodeTokenMapEntries(
+      pkg.targetStudentTokens,
+      500,
+      128,
+      200,
+      true
+    );
 
     return {
       pkgId,
@@ -727,14 +843,21 @@ class CbtFirebaseCloudService {
         duration: clampNum(pkg.duration, 1, 600, 40),
         description: clampStr(pkg.description || '', 2000),
         launched: pkg.launched !== false,
-        showKey: pkg.showKey !== false,
+        showKey: showKeyMode !== 'hide',
+        showKeyMode,
         tokenMode,
         customToken: clampStr(pkg.customToken || '', 40),
         targetMode,
         targetClasses,
         targetStudentIds,
+        targetClassTokenEntries,
+        targetStudentTokenEntries,
         startTime: clampStr(pkg.startTime || '00:00', 16),
         endTime: clampStr(pkg.endTime || '23:59', 16),
+        shuffleQuestions: Boolean(pkg.shuffleQuestions),
+        shuffleOptions: Boolean(pkg.shuffleOptions),
+        enforceEndTime: Boolean(pkg.enforceEndTime),
+        requireFullscreen: Boolean(pkg.requireFullscreen),
       },
       ownerUid,
     };
@@ -746,6 +869,12 @@ class CbtFirebaseCloudService {
     const options = (Array.isArray(q.options) ? q.options : [])
       .map((o) => clampStr(o, 2000))
       .slice(0, 10);
+    const optionImages = (Array.isArray(q.optionImages) ? q.optionImages : [])
+      .slice(0, 10)
+      .map((img) => {
+        const raw = String(img || '');
+        return raw.length <= 100000 ? raw : '';
+      });
     const targetClasses = (Array.isArray(q.targetClasses) ? q.targetClasses : [])
       .map((c) => clampStr(String(c || '').trim(), 80))
       .filter(Boolean)
@@ -756,14 +885,20 @@ class CbtFirebaseCloudService {
       .slice(0, 500);
     const rawPromptImage = String(q.promptImage || '');
     const promptImage = rawPromptImage.length <= 145000 ? rawPromptImage : '';
+    const rawAudioUrl = String(q.audioUrl || '').trim();
+    const audioUrl = rawAudioUrl.length <= 145000 ? rawAudioUrl : '';
+    const rawPrompt = clampStr(q.prompt || '', 4000);
+    const prompt = rawPrompt.trim() ? rawPrompt : (promptImage || audioUrl ? '' : 'Pertanyaan ujian');
 
     const mutable: Record<string, unknown> = {
       packageId: sanitizeId(String(q.packageId || ''), 'pkg_akm'),
       type: qType,
       stimulus: clampStr(q.stimulus || '', 8000),
-      prompt: clampNonEmptyStr(q.prompt, 'Pertanyaan ujian', 4000),
+      prompt,
       promptImage,
+      audioUrl,
       options,
+      optionImages,
       targetClasses,
       targetStudentIds,
       explanation: clampStr(q.explanation || '', 4000),
@@ -778,17 +913,42 @@ class CbtFirebaseCloudService {
     } else if (qType === 'TRUE_FALSE') {
       mutable.statements = (Array.isArray(q.statements) ? q.statements : [])
         .slice(0, 15)
-        .map((st: any) => ({
-          text: clampStr(st?.text || '', 1000),
-          answer: Boolean(st?.answer),
-        }));
+        .map((st: any) => {
+          const item: Record<string, unknown> = {
+            text: clampStr(st?.text || '', 1000),
+            answer: Boolean(st?.answer),
+          };
+          const stImg = String(st?.image || '');
+          if (stImg && stImg.length <= 100000) {
+            item.image = stImg;
+          }
+          return item;
+        });
     } else if (qType === 'MATCHING') {
       mutable.pairs = (Array.isArray(q.pairs) ? q.pairs : [])
         .slice(0, 15)
-        .map((p: any) => ({
-          left: clampStr(p?.left || '', 1000),
-          right: clampStr(p?.right || '', 1000),
-        }));
+        .map((p: any) => {
+          const item: Record<string, unknown> = {
+            left: clampStr(p?.left || '', 1000),
+            right: clampStr(p?.right || '', 1000),
+          };
+          const leftImg = String(p?.leftImage || '');
+          if (leftImg && leftImg.length <= 100000) {
+            item.leftImage = leftImg;
+          }
+          return item;
+        });
+    } else if (qType === 'SHORT_ANSWER') {
+      const rawList = Array.isArray(q.acceptedAnswers)
+        ? q.acceptedAnswers
+        : (typeof q.answer === 'string' && q.answer ? [q.answer] : []);
+      mutable.acceptedAnswers = rawList
+        .map((s: any) => clampStr(String(s || '').trim(), 300))
+        .filter(Boolean)
+        .slice(0, 20);
+      mutable.caseSensitive = Boolean(q.caseSensitive);
+    } else if (qType === 'ESSAY') {
+      mutable.rubric = clampStr(q.rubric || '', 2000);
     }
 
     return { qId, mutable, ownerUid };
@@ -814,6 +974,11 @@ class CbtFirebaseCloudService {
       .filter(Boolean)
       .slice(0, 100);
 
+    const rawFoto = String(u.foto || '');
+    const foto = rawFoto.length <= 145000 ? rawFoto : '';
+    const rawVerifier = String(u.authVerifier || '').trim();
+    const authVerifier = rawVerifier.length <= 200 ? rawVerifier : '';
+
     const mutable: Record<string, unknown> = {
       role: primaryRole,
       roles,
@@ -822,6 +987,8 @@ class CbtFirebaseCloudService {
       nis: clampStr(u.nis || '', 40),
       nisn: clampStr(u.nisn || '', 40),
       pin: isPureStudent ? clampStr(u.pin || u.nisn || '', 40) : '',
+      foto,
+      authVerifier,
       className: clampStr(u.className || '', 80),
       noAbsen: clampStr(u.noAbsen || '', 20),
       tempatLahir: clampStr(u.tempatLahir || '', 120),
@@ -835,12 +1002,96 @@ class CbtFirebaseCloudService {
       guruBk: clampStr(u.guruBk || '', 160),
       tahunAjaran: clampStr(u.tahunAjaran || '', 40),
       category: clampStr(u.category || '', 80),
+      ruang: clampStr(u.ruang || '', 80),
+      sesi: clampStr(u.sesi || '', 40),
       extraTimePct: clampNum(u.extraTimePct, 0, 200, 0),
       assignedPackages,
       sortOrder: clampNum(idx, 0, 100000, idx),
     };
 
     return { memberId, mutable, ownerUid };
+  }
+
+  private normalizeResultForFirestore(
+    r: Record<string, any>,
+    idx: number,
+    ownerUid: string,
+    usersById: Map<string, Record<string, any>>,
+    pkgsById: Map<string, Record<string, any>>
+  ) {
+    const resId = sanitizeId(String(r.id || ''), `res_${idx}`);
+    const userId = clampNonEmptyStr(r.studentId || r.userId, 'unknown', 128);
+    const pkgId = clampNonEmptyStr(r.packageId, 'pkg_akm', 128);
+    const stu = usersById.get(userId);
+    const pkg = pkgsById.get(pkgId);
+    const breakdown = Array.isArray(r.breakdown) ? r.breakdown : [];
+    const correctCount = breakdown.length > 0
+      ? breakdown.filter((b: any) => Number(b?.earned) >= 1).length
+      : clampNum(r.correctCount, 0, 1000, 0);
+
+    let detailsObj = {
+      answers: r.answers && typeof r.answers === 'object' ? r.answers : {},
+      breakdown,
+      violationLogs: Array.isArray(r.violationLogs) ? r.violationLogs : [],
+      autoSubmitted: Boolean(r.autoSubmitted),
+      autoReason: String(r.autoReason || ''),
+      packageSubject: String(r.packageSubject || pkg?.subject || pkg?.category || ''),
+      editedAt: r.editedAt ? String(r.editedAt) : '',
+      editedBy: r.editedBy ? String(r.editedBy) : '',
+    };
+    let detailsJson = JSON.stringify(detailsObj);
+    if (detailsJson.length > 118000) {
+      detailsObj = { ...detailsObj, violationLogs: detailsObj.violationLogs.slice(-20) };
+      detailsJson = JSON.stringify(detailsObj);
+    }
+    if (detailsJson.length > 118000) {
+      detailsObj = { ...detailsObj, breakdown: [] };
+      detailsJson = JSON.stringify(detailsObj);
+    }
+    if (detailsJson.length > 118000) {
+      detailsJson = '{}';
+    }
+
+    const mutable: Record<string, unknown> = {
+      userId,
+      studentName: clampNonEmptyStr(r.studentName || stu?.name, userId, 160),
+      nis: clampStr(r.nis || stu?.nis || '', 40),
+      className: clampStr(r.className || stu?.className || '', 80),
+      packageId: pkgId,
+      packageTitle: clampNonEmptyStr(r.packageTitle || pkg?.title, pkgId, 300),
+      score: clampNum(r.score, 0, 100, 0),
+      totalQuestions: clampNum(breakdown.length || r.totalQuestions, 0, 1000, 0),
+      correctCount: clampNum(correctCount, 0, 1000, 0),
+      violations: clampNum(r.violations, 0, 200, 0),
+      durationSeconds: clampNum(r.durationSeconds, 0, 86400, 0),
+      status: clampNonEmptyStr(r.status || 'completed', 'completed', 40),
+      needsManualReview: Boolean(r.needsManualReview),
+      detailsJson,
+      submittedAtText: clampStr(r.submittedAt || '', 64),
+      sortOrder: clampNum(idx, 0, 100000, idx),
+    };
+
+    return { resId, mutable, ownerUid };
+  }
+
+  private normalizeBroadcastForFirestore(
+    b: Record<string, any>,
+    idx: number,
+    ownerUid: string,
+    pkgsById: Map<string, Record<string, any>>
+  ) {
+    const bcId = sanitizeId(String(b.id || ''), `bc_${idx}`);
+    const targetPackageId = clampStr(b.targetId || b.targetPackageId || 'ALL', 128);
+    const pkg = pkgsById.get(targetPackageId);
+    const mutable: Record<string, unknown> = {
+      sender: clampNonEmptyStr(b.sender || 'Admin CBT', 'Admin CBT', 160),
+      message: clampNonEmptyStr(b.message, 'Pengumuman', 2000),
+      targetPackageId,
+      targetPackageTitle: clampStr(b.targetPackageTitle || pkg?.title || '', 300),
+      createdAtText: clampStr(b.createdAt || '', 64),
+      sortOrder: clampNum(idx, 0, 100000, idx),
+    };
+    return { bcId, mutable, ownerUid };
   }
 
   async pullWorkspaceSnapshot(): Promise<CloudWorkspacePullResult> {
@@ -875,11 +1126,14 @@ class CbtFirebaseCloudService {
         return {
           hasWorkspace: false,
           workspaceUpdatedAtMs: 0,
+          dataUpdatedAtMs: 0,
           syncVersion: '',
           settings: null,
           packages: [],
           questions: [],
           users: [],
+          results: [],
+          broadcasts: [],
         };
       }
     } catch (error) {
@@ -895,6 +1149,12 @@ class CbtFirebaseCloudService {
       packages = pkgDocs.map((d) => {
         const data = d.data();
         this.existingPkgIds.add(d.id);
+        const showKeyMode: 'inherit' | 'show' | 'hide' =
+          data.showKeyMode === 'inherit' || data.showKeyMode === 'show' || data.showKeyMode === 'hide'
+            ? data.showKeyMode
+            : data.showKey === false
+              ? 'hide'
+              : 'inherit';
         const mapped = {
           id: d.id,
           title: String(data.title || 'Paket Ujian'),
@@ -903,14 +1163,23 @@ class CbtFirebaseCloudService {
           duration: Number(data.duration) || 40,
           description: String(data.description || ''),
           launched: data.launched !== false,
-          showKey: data.showKey !== false,
-          tokenMode: data.tokenMode === 'custom' ? 'custom' : 'global',
+          showKey: showKeyMode,
+          tokenMode:
+            data.tokenMode === 'custom' || data.tokenMode === 'per_target'
+              ? data.tokenMode
+              : 'global',
           customToken: String(data.customToken || ''),
           targetMode: data.targetMode === 'ALL' || data.targetMode === 'CUSTOM' ? data.targetMode : 'MANUAL',
           targetClasses: Array.isArray(data.targetClasses) ? data.targetClasses.map(String) : [],
           targetStudentIds: Array.isArray(data.targetStudentIds) ? data.targetStudentIds.map(String) : [],
+          targetClassTokens: this.decodeTokenMapEntries(data.targetClassTokenEntries, false),
+          targetStudentTokens: this.decodeTokenMapEntries(data.targetStudentTokenEntries, true),
           startTime: String(data.startTime || '00:00'),
           endTime: String(data.endTime || '23:59'),
+          shuffleQuestions: Boolean(data.shuffleQuestions),
+          shuffleOptions: Boolean(data.shuffleOptions),
+          enforceEndTime: Boolean(data.enforceEndTime),
+          requireFullscreen: Boolean(data.requireFullscreen),
         };
         const norm = this.normalizePackageForFirestore(mapped, 0, String(data.ownerUid || user.uid));
         this.lastSyncedPkgJson.set(d.id, JSON.stringify(norm.mutable));
@@ -938,7 +1207,9 @@ class CbtFirebaseCloudService {
           stimulus: String(data.stimulus || ''),
           prompt: String(data.prompt || ''),
           promptImage: String(data.promptImage || ''),
+          audioUrl: String(data.audioUrl || ''),
           options: Array.isArray(data.options) ? data.options.map(String) : [],
+          optionImages: Array.isArray(data.optionImages) ? data.optionImages.map(String) : [],
           targetClasses: Array.isArray(data.targetClasses) ? data.targetClasses.map(String) : [],
           targetStudentIds: Array.isArray(data.targetStudentIds) ? data.targetStudentIds.map(String) : [],
           explanation: String(data.explanation || ''),
@@ -949,12 +1220,25 @@ class CbtFirebaseCloudService {
           mapped.answer = Array.isArray(data.answerIndices) ? data.answerIndices.map(Number) : [];
         } else if (qType === 'TRUE_FALSE') {
           mapped.statements = Array.isArray(data.statements)
-            ? data.statements.map((s: any) => ({ text: String(s?.text || ''), answer: Boolean(s?.answer) }))
+            ? data.statements.map((s: any) => ({
+                text: String(s?.text || ''),
+                answer: Boolean(s?.answer),
+                ...(s?.image ? { image: String(s.image) } : {}),
+              }))
             : [];
         } else if (qType === 'MATCHING') {
           mapped.pairs = Array.isArray(data.pairs)
-            ? data.pairs.map((p: any) => ({ left: String(p?.left || ''), right: String(p?.right || '') }))
+            ? data.pairs.map((p: any) => ({
+                left: String(p?.left || ''),
+                right: String(p?.right || ''),
+                ...(p?.leftImage ? { leftImage: String(p.leftImage) } : {}),
+              }))
             : [];
+        } else if (qType === 'SHORT_ANSWER') {
+          mapped.acceptedAnswers = Array.isArray(data.acceptedAnswers) ? data.acceptedAnswers.map(String) : [];
+          mapped.caseSensitive = Boolean(data.caseSensitive);
+        } else if (qType === 'ESSAY') {
+          mapped.rubric = String(data.rubric || '');
         }
         const norm = this.normalizeQuestionForFirestore(mapped, 0, String(data.ownerUid || user.uid));
         this.lastSyncedQuestionJson.set(d.id, JSON.stringify(norm.mutable));
@@ -975,7 +1259,7 @@ class CbtFirebaseCloudService {
       const rawMembers = mDocs.map((d) => {
         const data = d.data();
         this.existingMemberIds.add(d.id);
-        const mapped = {
+        const mapped: Record<string, any> = {
           id: d.id,
           role: String(data.role || 'student'),
           roles: Array.isArray(data.roles) ? data.roles.map(String) : [String(data.role || 'student')],
@@ -984,6 +1268,8 @@ class CbtFirebaseCloudService {
           nis: String(data.nis || ''),
           nisn: String(data.nisn || ''),
           pin: String(data.pin || ''),
+          foto: String(data.foto || ''),
+          ...(data.authVerifier ? { authVerifier: String(data.authVerifier) } : {}),
           className: String(data.className || ''),
           noAbsen: String(data.noAbsen || ''),
           tempatLahir: String(data.tempatLahir || ''),
@@ -997,6 +1283,8 @@ class CbtFirebaseCloudService {
           guruBk: String(data.guruBk || ''),
           tahunAjaran: String(data.tahunAjaran || ''),
           category: String(data.category || ''),
+          ruang: String(data.ruang || ''),
+          sesi: String(data.sesi || ''),
           extraTimePct: Number(data.extraTimePct) || 0,
           assignedPackages: Array.isArray(data.assignedPackages) ? data.assignedPackages.map(String) : [],
           sortOrder: Number(data.sortOrder) || 0,
@@ -1012,7 +1300,84 @@ class CbtFirebaseCloudService {
       handleFirestoreError(error, OperationType.LIST, membersPath);
     }
 
+    const usersById = new Map(users.map((u) => [String(u.id), u]));
+    const pkgsById = new Map(packages.map((p) => [String(p.id), p]));
+
+    const resultsPath = `${wsPath}/results`;
+    let results: Array<Record<string, any>> = [];
+    try {
+      const rDocs = await this.fetchPaginatedDocs(resultsPath, user.uid, isBootstrap, 500, 10);
+      this.existingResultIds.clear();
+      this.lastSyncedResultJson.clear();
+      const rawResults = rDocs.map((d) => {
+        const data = d.data();
+        this.existingResultIds.add(d.id);
+        let parsedDetails: Record<string, any> = {};
+        if (typeof data.detailsJson === 'string' && data.detailsJson) {
+          try {
+            parsedDetails = JSON.parse(data.detailsJson);
+          } catch {
+            parsedDetails = {};
+          }
+        }
+        const mapped: Record<string, any> = {
+          id: d.id,
+          studentId: String(data.userId || ''),
+          packageId: String(data.packageId || ''),
+          packageTitle: String(data.packageTitle || ''),
+          packageSubject: String(parsedDetails.packageSubject || ''),
+          answers: parsedDetails.answers && typeof parsedDetails.answers === 'object' ? parsedDetails.answers : {},
+          score: Number(data.score) || 0,
+          breakdown: Array.isArray(parsedDetails.breakdown) ? parsedDetails.breakdown : [],
+          violations: Number(data.violations) || 0,
+          violationLogs: Array.isArray(parsedDetails.violationLogs) ? parsedDetails.violationLogs : [],
+          autoSubmitted: Boolean(parsedDetails.autoSubmitted),
+          autoReason: String(parsedDetails.autoReason || ''),
+          needsManualReview: Boolean(data.needsManualReview),
+          submittedAt: String(data.submittedAtText || ''),
+          ...(parsedDetails.editedAt ? { editedAt: String(parsedDetails.editedAt) } : {}),
+          ...(parsedDetails.editedBy ? { editedBy: String(parsedDetails.editedBy) } : {}),
+          sortOrder: Number(data.sortOrder) || 0,
+        };
+        const norm = this.normalizeResultForFirestore(mapped, mapped.sortOrder, String(data.ownerUid || user.uid), usersById, pkgsById);
+        this.lastSyncedResultJson.set(d.id, JSON.stringify(norm.mutable));
+        return mapped;
+      });
+      rawResults.sort((a, b) => a.sortOrder - b.sortOrder);
+      results = rawResults;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, resultsPath);
+    }
+
+    const broadcastsPath = `${wsPath}/broadcasts`;
+    let broadcasts: Array<Record<string, any>> = [];
+    try {
+      const bDocs = await this.fetchPaginatedDocs(broadcastsPath, user.uid, isBootstrap, 200, 5);
+      this.existingBroadcastIds.clear();
+      this.lastSyncedBroadcastJson.clear();
+      const rawBroadcasts = bDocs.map((d) => {
+        const data = d.data();
+        this.existingBroadcastIds.add(d.id);
+        const mapped: Record<string, any> = {
+          id: d.id,
+          targetId: String(data.targetPackageId || 'ALL'),
+          message: String(data.message || ''),
+          sender: String(data.sender || ''),
+          createdAt: String(data.createdAtText || ''),
+          sortOrder: Number(data.sortOrder) || 0,
+        };
+        const norm = this.normalizeBroadcastForFirestore(mapped, mapped.sortOrder, String(data.ownerUid || user.uid), pkgsById);
+        this.lastSyncedBroadcastJson.set(d.id, JSON.stringify(norm.mutable));
+        return mapped;
+      });
+      rawBroadcasts.sort((a, b) => a.sortOrder - b.sortOrder);
+      broadcasts = rawBroadcasts;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, broadcastsPath);
+    }
+
     this.remoteIdsLoaded = true;
+    const dataUpdatedAtMs = Number(wsData?.dataUpdatedAtMs) || this.workspaceUpdatedAtMs;
     const settings: Record<string, any> = {
       schoolName: String(wsData?.schoolName || 'SMA Negeri 1 Harapan Nusantara'),
       academicYear: String(wsData?.academicYear || '2026/2027'),
@@ -1023,22 +1388,48 @@ class CbtFirebaseCloudService {
       globalToken: String(wsData?.globalToken || 'AKM26X'),
       subjects: Array.isArray(wsData?.subjects) && wsData.subjects.length > 0 ? wsData.subjects.map(String) : undefined,
       siteTitle: String(wsData?.siteTitle || ''),
+      siteIcon: String(wsData?.siteIcon || ''),
+      faviconUrl: String(wsData?.faviconUrl || ''),
       showDemoQuickAccess: wsData?.showDemoQuickAccess !== false,
       kkm: Number(wsData?.kkm) || 75,
       maxViolations: Number(wsData?.maxViolations) || 3,
       showScoreToStudent: Boolean(wsData?.showScoreToStudent),
       showKeyToStudent: Boolean(wsData?.showKeyToStudent),
+      cloudSyncVersion: this.syncVersion,
     };
+
+    const wsCompare = {
+      schoolName: settings.schoolName,
+      academicYear: settings.academicYear,
+      schoolAddress: settings.schoolAddress,
+      principalName: settings.principalName,
+      principalNip: settings.principalNip,
+      coordinatorName: settings.coordinatorName,
+      globalToken: settings.globalToken,
+      subjects: settings.subjects || [],
+      siteTitle: settings.siteTitle,
+      siteIcon: settings.siteIcon,
+      faviconUrl: settings.faviconUrl,
+      showDemoQuickAccess: settings.showDemoQuickAccess,
+      kkm: settings.kkm,
+      maxViolations: settings.maxViolations,
+      showScoreToStudent: settings.showScoreToStudent,
+      showKeyToStudent: settings.showKeyToStudent,
+    };
+    this.lastSyncedWsJson = JSON.stringify(wsCompare);
 
     this.notify();
     return {
       hasWorkspace: true,
       workspaceUpdatedAtMs: this.workspaceUpdatedAtMs,
+      dataUpdatedAtMs,
       syncVersion: this.syncVersion,
       settings,
       packages,
       questions,
       users,
+      results,
+      broadcasts,
     };
   }
 
@@ -1052,7 +1443,18 @@ class CbtFirebaseCloudService {
     packages: Array<Record<string, any>>;
     questions?: Array<Record<string, any>>;
     users?: Array<Record<string, any>>;
-  }): Promise<{ syncedPackages: number; syncedQuestions: number; syncedMembers: number }> {
+    results?: Array<Record<string, any>>;
+    broadcasts?: Array<Record<string, any>>;
+    dataUpdatedAtMs?: number;
+  }): Promise<{
+    syncedPackages: number;
+    syncedQuestions: number;
+    syncedMembers: number;
+    syncedResults: number;
+    syncedBroadcasts: number;
+    syncVersion: string;
+    dataUpdatedAtMs: number;
+  }> {
     return this.enqueueCloudOp(() => this.performSyncWorkspaceSnapshot(payload));
   }
 
@@ -1061,7 +1463,18 @@ class CbtFirebaseCloudService {
     packages: Array<Record<string, any>>;
     questions?: Array<Record<string, any>>;
     users?: Array<Record<string, any>>;
-  }): Promise<{ syncedPackages: number; syncedQuestions: number; syncedMembers: number }> {
+    results?: Array<Record<string, any>>;
+    broadcasts?: Array<Record<string, any>>;
+    dataUpdatedAtMs?: number;
+  }): Promise<{
+    syncedPackages: number;
+    syncedQuestions: number;
+    syncedMembers: number;
+    syncedResults: number;
+    syncedBroadcasts: number;
+    syncVersion: string;
+    dataUpdatedAtMs: number;
+  }> {
     const user = auth.currentUser;
     if (!user || !user.emailVerified) {
       throw new Error('Masuk dengan Google terlebih dahulu untuk sinkronisasi Cloud.');
@@ -1084,6 +1497,9 @@ class CbtFirebaseCloudService {
         .filter(Boolean)
         .slice(0, 80);
 
+      const rawSiteIcon = String(s.siteIcon || '');
+      const rawFavicon = String(s.faviconUrl || '');
+
       const wsMutableCompare = {
         schoolName: clampNonEmptyStr(s.schoolName, 'SMA Negeri 1 Harapan Nusantara', 200),
         academicYear: clampNonEmptyStr(s.academicYear, '2026/2027', 40),
@@ -1094,6 +1510,8 @@ class CbtFirebaseCloudService {
         globalToken: clampStr(s.globalToken || 'AKM26X', 40),
         subjects,
         siteTitle: clampStr(s.siteTitle || '', 200),
+        siteIcon: rawSiteIcon.length <= 145000 ? rawSiteIcon : '',
+        faviconUrl: rawFavicon.length <= 145000 ? rawFavicon : '',
         showDemoQuickAccess: s.showDemoQuickAccess !== false,
         kkm: clampNum(s.kkm, 0, 100, 75),
         maxViolations: clampNum(s.maxViolations, 1, 20, 3),
@@ -1103,9 +1521,16 @@ class CbtFirebaseCloudService {
 
       const nextSyncVersion = Date.now().toString(36);
       const wsHash = JSON.stringify(wsMutableCompare);
+      const dataUpdatedAtMs = clampNum(
+        payload.dataUpdatedAtMs || s.dataUpdatedAtMs || Date.now(),
+        0,
+        99999999999999,
+        Date.now()
+      );
 
+      type SubColName = 'packages' | 'questions' | 'members' | 'results' | 'broadcasts';
       interface SyncOp {
-        collection: 'packages' | 'questions' | 'members';
+        collection: SubColName;
         id: string;
         hash?: string;
         mutable?: Record<string, unknown>;
@@ -1118,6 +1543,7 @@ class CbtFirebaseCloudService {
 
       // Collect package writes & deletes
       const pkgs = Array.isArray(payload.packages) ? payload.packages.slice(0, 500) : [];
+      const pkgsById = new Map(pkgs.map((p) => [String(p.id), p]));
       const currentPkgIds = new Set<string>();
       for (let i = 0; i < pkgs.length; i += 1) {
         const { pkgId, mutable } = this.normalizePackageForFirestore(pkgs[i], i, ownerUid);
@@ -1185,6 +1611,7 @@ class CbtFirebaseCloudService {
       // Collect member writes & deletes (when users array is provided)
       const hasUsersPayload = Array.isArray(payload.users);
       const usersList = hasUsersPayload ? payload.users!.slice(0, 10000) : [];
+      const usersById = new Map(usersList.map((u) => [String(u.id), u]));
       const currentMemberIds = new Set<string>();
       if (hasUsersPayload) {
         for (let i = 0; i < usersList.length; i += 1) {
@@ -1218,12 +1645,96 @@ class CbtFirebaseCloudService {
         }
       }
 
+      // Collect results writes & deletes (when results array is provided)
+      const hasResultsPayload = Array.isArray(payload.results);
+      const resultsList = hasResultsPayload ? payload.results!.slice(0, 5000) : [];
+      const currentResultIds = new Set<string>();
+      if (hasResultsPayload) {
+        for (let i = 0; i < resultsList.length; i += 1) {
+          const { resId, mutable } = this.normalizeResultForFirestore(
+            resultsList[i],
+            i,
+            ownerUid,
+            usersById,
+            pkgsById
+          );
+          currentResultIds.add(resId);
+          const h = JSON.stringify(mutable);
+          const exists = this.existingResultIds.has(resId);
+          if (!exists || h !== this.lastSyncedResultJson.get(resId)) {
+            const rRef = doc(db, 'cbtWorkspaces', DEFAULT_WORKSPACE_ID, 'results', resId);
+            ops.push({
+              collection: 'results',
+              id: resId,
+              hash: h,
+              mutable,
+              type: exists ? 'update' : 'create',
+              path: `${wsPath}/results/${resId}`,
+              ref: rRef,
+            });
+          }
+        }
+        for (const oldResId of this.existingResultIds) {
+          if (!currentResultIds.has(oldResId)) {
+            ops.push({
+              collection: 'results',
+              id: oldResId,
+              type: 'delete',
+              path: `${wsPath}/results/${oldResId}`,
+              ref: doc(db, 'cbtWorkspaces', DEFAULT_WORKSPACE_ID, 'results', oldResId),
+            });
+          }
+        }
+      }
+
+      // Collect broadcasts writes & deletes (when broadcasts array is provided)
+      const hasBroadcastsPayload = Array.isArray(payload.broadcasts);
+      const broadcastsList = hasBroadcastsPayload ? payload.broadcasts!.slice(0, 500) : [];
+      const currentBroadcastIds = new Set<string>();
+      if (hasBroadcastsPayload) {
+        for (let i = 0; i < broadcastsList.length; i += 1) {
+          const { bcId, mutable } = this.normalizeBroadcastForFirestore(
+            broadcastsList[i],
+            i,
+            ownerUid,
+            pkgsById
+          );
+          currentBroadcastIds.add(bcId);
+          const h = JSON.stringify(mutable);
+          const exists = this.existingBroadcastIds.has(bcId);
+          if (!exists || h !== this.lastSyncedBroadcastJson.get(bcId)) {
+            const bRef = doc(db, 'cbtWorkspaces', DEFAULT_WORKSPACE_ID, 'broadcasts', bcId);
+            ops.push({
+              collection: 'broadcasts',
+              id: bcId,
+              hash: h,
+              mutable,
+              type: exists ? 'update' : 'create',
+              path: `${wsPath}/broadcasts/${bcId}`,
+              ref: bRef,
+            });
+          }
+        }
+        for (const oldBcId of this.existingBroadcastIds) {
+          if (!currentBroadcastIds.has(oldBcId)) {
+            ops.push({
+              collection: 'broadcasts',
+              id: oldBcId,
+              type: 'delete',
+              path: `${wsPath}/broadcasts/${oldBcId}`,
+              ref: doc(db, 'cbtWorkspaces', DEFAULT_WORKSPACE_ID, 'broadcasts', oldBcId),
+            });
+          }
+        }
+      }
+
       // Ensure workspace parent doc is created or updated first when needed
       if (!this.remoteWorkspaceExists || wsHash !== this.lastSyncedWsJson || ops.length > 0) {
         try {
           const wsPayload = {
             ...wsMutableCompare,
             syncVersion: nextSyncVersion,
+            dataUpdatedAtMs,
             updatedAt: serverTimestamp(),
           };
           if (!this.remoteWorkspaceExists) {
@@ -1250,6 +1761,14 @@ class CbtFirebaseCloudService {
         }
       }
 
+      const getBucket = (col: SubColName): { idSet: Set<string>; hashMap: Map<string, string> } => {
+        if (col === 'packages') return { idSet: this.existingPkgIds, hashMap: this.lastSyncedPkgJson };
+        if (col === 'questions') return { idSet: this.existingQuestionIds, hashMap: this.lastSyncedQuestionJson };
+        if (col === 'members') return { idSet: this.existingMemberIds, hashMap: this.lastSyncedMemberJson };
+        if (col === 'results') return { idSet: this.existingResultIds, hashMap: this.lastSyncedResultJson };
+        return { idSet: this.existingBroadcastIds, hashMap: this.lastSyncedBroadcastJson };
+      };
+
       const buildOpData = (op: SyncOp): Record<string, unknown> => {
         if (op.type === 'update') {
           return { ...(op.mutable || {}), updatedAt: serverTimestamp() };
@@ -1266,18 +1785,7 @@ class CbtFirebaseCloudService {
 
       const applyCommittedChunkToCache = (chunk: SyncOp[]) => {
         for (const op of chunk) {
-          const idSet =
-            op.collection === 'packages'
-              ? this.existingPkgIds
-              : op.collection === 'questions'
-                ? this.existingQuestionIds
-                : this.existingMemberIds;
-          const hashMap =
-            op.collection === 'packages'
-              ? this.lastSyncedPkgJson
-              : op.collection === 'questions'
-                ? this.lastSyncedQuestionJson
-                : this.lastSyncedMemberJson;
+          const { idSet, hashMap } = getBucket(op.collection);
           if (op.type === 'delete') {
             idSet.delete(op.id);
             hashMap.delete(op.id);
@@ -1304,8 +1812,7 @@ class CbtFirebaseCloudService {
         await batch.commit();
       };
 
-      // Keep each batch strictly within Firestore's 20 rule-lookup (exists/get) limit:
-      // allow create calls exists(workspace) + optionally exists(admins/uid) / get(workspace)
+      // Keep each batch strictly within Firestore's 20 rule-lookup (exists/get) limit
       const maxCreatesPerBatch = isBootstrap ? 12 : 6;
       const maxOpsPerBatch = 15;
       let cursor = 0;
@@ -1336,7 +1843,6 @@ class CbtFirebaseCloudService {
             errMsg.includes('No document to update');
 
           if (mayBeStaleExistence) {
-            // If a stale local cache caused create-on-existing or update-on-missing, reconcile this small chunk once
             let reconciled = false;
             try {
               const fixedChunk: SyncOp[] = [];
@@ -1350,18 +1856,7 @@ class CbtFirebaseCloudService {
                   fixedChunk.push({ ...op, type: 'create' });
                 } else if (!snap.exists() && op.type === 'delete') {
                   reconciled = true;
-                  const idSet =
-                    op.collection === 'packages'
-                      ? this.existingPkgIds
-                      : op.collection === 'questions'
-                        ? this.existingQuestionIds
-                        : this.existingMemberIds;
-                  const hashMap =
-                    op.collection === 'packages'
-                      ? this.lastSyncedPkgJson
-                      : op.collection === 'questions'
-                        ? this.lastSyncedQuestionJson
-                        : this.lastSyncedMemberJson;
+                  const { idSet, hashMap } = getBucket(op.collection);
                   idSet.delete(op.id);
                   hashMap.delete(op.id);
                 } else {
@@ -1394,6 +1889,10 @@ class CbtFirebaseCloudService {
         syncedPackages: currentPkgIds.size,
         syncedQuestions: currentQuestionIds.size,
         syncedMembers: hasUsersPayload ? currentMemberIds.size : this.memberCount,
+        syncedResults: hasResultsPayload ? currentResultIds.size : this.existingResultIds.size,
+        syncedBroadcasts: hasBroadcastsPayload ? currentBroadcastIds.size : this.existingBroadcastIds.size,
+        syncVersion: this.syncVersion,
+        dataUpdatedAtMs,
       };
     } finally {
       this.syncing = false;

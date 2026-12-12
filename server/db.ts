@@ -87,6 +87,8 @@ db.exec(`
     guru_bk TEXT NOT NULL DEFAULT '',
     tahun_ajaran TEXT NOT NULL DEFAULT '',
     category TEXT NOT NULL DEFAULT '',
+    ruang TEXT NOT NULL DEFAULT '',
+    sesi TEXT NOT NULL DEFAULT '',
     extra_time_pct INTEGER NOT NULL DEFAULT 0,
     assigned_packages_json TEXT NOT NULL DEFAULT '[]',
     sort_order INTEGER NOT NULL DEFAULT 0
@@ -134,19 +136,36 @@ db.exec(`
     expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    actor_name TEXT NOT NULL,
+    actor_role TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}'
+  );
 `);
 
-// Safe migration for existing databases adding roles_json column
+// Safe migration for existing databases adding roles_json, ruang, sesi columns
 try {
   const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
   if (!userCols.some((c) => c.name === 'roles_json')) {
     db.exec("ALTER TABLE users ADD COLUMN roles_json TEXT NOT NULL DEFAULT '[]';");
   }
+  if (!userCols.some((c) => c.name === 'ruang')) {
+    db.exec("ALTER TABLE users ADD COLUMN ruang TEXT NOT NULL DEFAULT '';");
+  }
+  if (!userCols.some((c) => c.name === 'sesi')) {
+    db.exec("ALTER TABLE users ADD COLUMN sesi TEXT NOT NULL DEFAULT '';");
+  }
   db.exec(
     "UPDATE users SET roles_json = json_array(role) WHERE roles_json IS NULL OR TRIM(roles_json) = '' OR TRIM(roles_json) = '[]';"
   );
 } catch (err) {
-  console.error('Users roles_json migration warning:', err);
+  console.error('Users column migration warning:', err);
 }
 
 export type { UserRole };
@@ -254,6 +273,8 @@ export interface DbUserRow {
   guru_bk: string;
   tahun_ajaran: string;
   category: string;
+  ruang: string;
+  sesi: string;
   extra_time_pct: number;
   assigned_packages_json: string;
   sort_order: number;
@@ -285,8 +306,11 @@ export interface ApiUser {
   guruBk: string;
   tahunAjaran: string;
   category: string;
+  ruang: string;
+  sesi: string;
   extraTimePct: number;
   assignedPackages: string[];
+  authVerifier?: string;
 }
 
 export function hashPassword(plain: string): string {
@@ -358,9 +382,137 @@ export function rowToApiUser(row: DbUserRow): ApiUser {
     guruBk: row.guru_bk,
     tahunAjaran: row.tahun_ajaran,
     category: row.category,
+    ruang: row.ruang || '',
+    sesi: row.sesi || '',
     extraTimePct: Number(row.extra_time_pct) || 0,
     assignedPackages: assigned
   };
+}
+
+export interface WorkspaceMeta {
+  initializedByUser: boolean;
+  dataUpdatedAtMs: number;
+  lastResetAtMs: number;
+  cloudSyncVersion: string;
+}
+
+function detectLegacyCustomization(): WorkspaceMeta {
+  const appRow = db.prepare('SELECT value_json FROM settings WHERE key = ?').get('app') as
+    | { value_json: string }
+    | undefined;
+  let parsedSettings: Partial<SeedSettings> = {};
+  if (appRow) {
+    try {
+      parsedSettings = JSON.parse(appRow.value_json);
+    } catch {
+      parsedSettings = {};
+    }
+  }
+  const defSettings = createSeedSettings();
+  const userCnt = Number((db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number })?.cnt || 0);
+  const pkgCnt = Number((db.prepare('SELECT COUNT(*) AS cnt FROM packages').get() as { cnt: number })?.cnt || 0);
+  const qCnt = Number((db.prepare('SELECT COUNT(*) AS cnt FROM questions').get() as { cnt: number })?.cnt || 0);
+  const resCnt = Number((db.prepare('SELECT COUNT(*) AS cnt FROM results').get() as { cnt: number })?.cnt || 0);
+  const bcCnt = Number((db.prepare('SELECT COUNT(*) AS cnt FROM broadcasts').get() as { cnt: number })?.cnt || 0);
+
+  const settingsCustomized =
+    Boolean(parsedSettings.settingsUpdatedAt) ||
+    (parsedSettings.schoolName !== undefined && parsedSettings.schoolName !== defSettings.schoolName) ||
+    (parsedSettings.coordinatorName !== undefined && parsedSettings.coordinatorName !== defSettings.coordinatorName) ||
+    (parsedSettings.principalName !== undefined && parsedSettings.principalName !== defSettings.principalName) ||
+    (parsedSettings.globalToken !== undefined && parsedSettings.globalToken !== defSettings.globalToken) ||
+    (parsedSettings.siteTitle !== undefined && parsedSettings.siteTitle !== defSettings.siteTitle) ||
+    Boolean(parsedSettings.siteIcon) ||
+    Boolean(parsedSettings.faviconUrl) ||
+    (parsedSettings.showScoreToStudent !== undefined && parsedSettings.showScoreToStudent !== defSettings.showScoreToStudent) ||
+    (parsedSettings.showKeyToStudent !== undefined && parsedSettings.showKeyToStudent !== defSettings.showKeyToStudent) ||
+    (parsedSettings.kkm !== undefined && Number(parsedSettings.kkm) !== defSettings.kkm) ||
+    (parsedSettings.maxViolations !== undefined && Number(parsedSettings.maxViolations) !== defSettings.maxViolations);
+
+  const countsDifferFromSeed =
+    userCnt !== 5 || pkgCnt !== 4 || qCnt !== 20 || resCnt > 0 || bcCnt > 0;
+
+  const customized = settingsCustomized || countsDifferFromSeed;
+  const parsedTs = Date.parse(String(parsedSettings.settingsUpdatedAt || ''));
+  return {
+    initializedByUser: customized,
+    dataUpdatedAtMs: customized ? (Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : Date.now()) : 0,
+    lastResetAtMs: 0,
+    cloudSyncVersion: String(parsedSettings.cloudSyncVersion || ''),
+  };
+}
+
+export function getWorkspaceMeta(): WorkspaceMeta {
+  const row = db.prepare('SELECT value_json FROM settings WHERE key = ?').get('workspace_meta') as
+    | { value_json: string }
+    | undefined;
+  if (!row) {
+    const inferred = detectLegacyCustomization();
+    saveWorkspaceMeta(inferred);
+    return inferred;
+  }
+  try {
+    const parsed = JSON.parse(row.value_json);
+    return {
+      initializedByUser: Boolean(parsed.initializedByUser),
+      dataUpdatedAtMs: Math.max(0, Number(parsed.dataUpdatedAtMs) || 0),
+      lastResetAtMs: Math.max(0, Number(parsed.lastResetAtMs) || 0),
+      cloudSyncVersion: String(parsed.cloudSyncVersion || ''),
+    };
+  } catch {
+    const fallback = detectLegacyCustomization();
+    saveWorkspaceMeta(fallback);
+    return fallback;
+  }
+}
+
+export function saveWorkspaceMeta(meta: WorkspaceMeta): WorkspaceMeta {
+  const clean: WorkspaceMeta = {
+    initializedByUser: Boolean(meta.initializedByUser),
+    dataUpdatedAtMs: Math.max(0, Number(meta.dataUpdatedAtMs) || 0),
+    lastResetAtMs: Math.max(0, Number(meta.lastResetAtMs) || 0),
+    cloudSyncVersion: String(meta.cloudSyncVersion || '').slice(0, 64),
+  };
+  db.prepare(
+    'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
+  ).run('workspace_meta', JSON.stringify(clean));
+  return clean;
+}
+
+export function markWorkspaceModified(overrideDataUpdatedAtMs?: number): WorkspaceMeta {
+  const current = getWorkspaceMeta();
+  const now = Date.now();
+  const nextMs = Math.max(
+    now,
+    (current.dataUpdatedAtMs || 0) + 1,
+    Number(overrideDataUpdatedAtMs) || 0
+  );
+  return saveWorkspaceMeta({
+    ...current,
+    initializedByUser: true,
+    dataUpdatedAtMs: nextMs,
+  });
+}
+
+export function setCloudSyncVersion(cloudSyncVersion: string, dataUpdatedAtMs?: number): WorkspaceMeta {
+  const current = getWorkspaceMeta();
+  const cleanVersion = String(cloudSyncVersion || '').trim().slice(0, 64);
+  const nextDataMs =
+    Number(dataUpdatedAtMs) > current.dataUpdatedAtMs
+      ? Number(dataUpdatedAtMs)
+      : current.dataUpdatedAtMs;
+  const saved = saveWorkspaceMeta({
+    ...current,
+    cloudSyncVersion: cleanVersion,
+    dataUpdatedAtMs: nextDataMs,
+  });
+  const appSettings = getSettings();
+  db.prepare(
+    'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
+  ).run('app', JSON.stringify({ ...appSettings, cloudSyncVersion: cleanVersion, dataUpdatedAtMs: nextDataMs }));
+  bumpStateVersion();
+  checkpointDatabase('TRUNCATE');
+  return saved;
 }
 
 export function getSettings(): SeedSettings {
@@ -426,6 +578,7 @@ export function ensureSeeded(): void {
     if (!existingSettings) {
       saveSettings(createSeedSettings());
     }
+    getWorkspaceMeta();
     return;
   }
 
@@ -441,6 +594,7 @@ export function ensureSeeded(): void {
     db.prepare(
       'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
     ).run('seed_initialized_v1', '"1"');
+    getWorkspaceMeta();
     return;
   }
 
@@ -452,8 +606,8 @@ export function ensureSeeded(): void {
       id, role, roles_json, username, password_hash, password_is_nisn, pin_display,
       name, nis, nisn, class_name, no_absen, tempat_lahir, tanggal_lahir,
       email, foto, alamat, no_hp, jenis_kelamin, status_siswa, wali_kelas,
-      guru_bk, tahun_ajaran, category, extra_time_pct, assigned_packages_json, sort_order
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      guru_bk, tahun_ajaran, category, ruang, sesi, extra_time_pct, assigned_packages_json, sort_order
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   seedUsers.forEach((u, idx) => {
     const roles = normalizeUserRoles(u.roles, u.role);
@@ -487,6 +641,8 @@ export function ensureSeeded(): void {
       u.guruBk || '',
       u.tahunAjaran || '2026/2027',
       u.category,
+      u.ruang || '',
+      u.sesi || '',
       u.extraTimePct,
       JSON.stringify(u.assignedPackages || []),
       idx
@@ -506,6 +662,12 @@ export function ensureSeeded(): void {
   db.prepare(
     'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
   ).run('seed_initialized_v1', '"1"');
+  saveWorkspaceMeta({
+    initializedByUser: false,
+    dataUpdatedAtMs: 0,
+    lastResetAtMs: 0,
+    cloudSyncVersion: '',
+  });
   checkpointDatabase('TRUNCATE');
 }
 
@@ -602,11 +764,33 @@ export function getAllBroadcasts(): any[] {
   return rows.map((r) => JSON.parse(r.data_json));
 }
 
-export function getFullAdminState() {
+export function getFullAdminState(includeAdminSecrets = false) {
+  const meta = getWorkspaceMeta();
+  const rawSettings = getSettings();
+  const settings = {
+    ...rawSettings,
+    cloudSyncVersion: meta.cloudSyncVersion || rawSettings.cloudSyncVersion || '',
+    dataUpdatedAtMs: meta.dataUpdatedAtMs,
+  };
   return {
     version: getStateVersion(),
-    settings: getSettings(),
-    users: getAllUserRows().map(rowToApiUser),
+    isUntouchedSeed: !meta.initializedByUser,
+    dataUpdatedAtMs: meta.dataUpdatedAtMs,
+    lastResetAtMs: meta.lastResetAtMs,
+    cloudSyncVersion: meta.cloudSyncVersion || rawSettings.cloudSyncVersion || '',
+    settings,
+    users: getAllUserRows().map((row) => {
+      const apiUser = rowToApiUser(row);
+      if (
+        includeAdminSecrets &&
+        row.id !== 'adm_1' &&
+        row.password_hash &&
+        (isUserStaff(row) || row.password_is_nisn === 0)
+      ) {
+        return { ...apiUser, authVerifier: row.password_hash };
+      }
+      return apiUser;
+    }),
     packages: getAllPackages(),
     questions: getAllQuestions(),
     sessions: getAllSessions(),
@@ -626,8 +810,12 @@ export function syncAdminFullState(
       : getUserRoles(callerOrAdminId);
   const isFullAdmin = callerRoles.includes('admin');
   const canEditTeachingData = isFullAdmin || callerRoles.includes('guru');
-  const canManageExamOps = isFullAdmin || callerRoles.includes('proktor') || callerRoles.includes('pengawas');
+  const canManageTokens = isFullAdmin || callerRoles.includes('proktor');
+  const canResetExam = canEditTeachingData || callerRoles.includes('proktor');
   const explicitDeletes = Boolean(payload?.explicitDeletes);
+  const syncSource = String(payload?.source || 'ui');
+  const isCloudPull = syncSource === 'cloud_pull';
+  const currentMeta = getWorkspaceMeta();
   const delSet = (bucket: string): Set<string> => {
     const list = payload?.deletes?.[bucket];
     if (!Array.isArray(list)) return new Set<string>();
@@ -641,18 +829,52 @@ export function syncAdminFullState(
   const delBroadcasts = delSet('broadcasts');
   const deletedUserIds = new Set<string>();
   const deletedPackageIds = new Set<string>();
+  const nowIso = new Date().toISOString();
 
   db.exec('BEGIN IMMEDIATE;');
   try {
     if (isFullAdmin && payload.settings && typeof payload.settings === 'object') {
-      saveSettings({
+      const nextCloudVer = isCloudPull
+        ? String(payload.cloudSyncVersion || payload.settings.cloudSyncVersion || currentMeta.cloudSyncVersion || '')
+        : String(payload.settings.cloudSyncVersion || currentMeta.cloudSyncVersion || '');
+      const savedSettings = saveSettings({
         ...payload.settings,
-        settingsUpdatedAt: new Date().toISOString()
+        cloudSyncVersion: nextCloudVer,
+        settingsUpdatedAt: isCloudPull && payload.settings.settingsUpdatedAt
+          ? String(payload.settings.settingsUpdatedAt)
+          : nowIso
       });
-    } else if (canManageExamOps && payload.settings && typeof payload.settings === 'object') {
-      const nextToken = String(payload.settings.globalToken || '').trim().toUpperCase().slice(0, 40);
-      if (nextToken) {
-        saveSettings({ globalToken: nextToken });
+      if (isCloudPull && nextCloudVer !== currentMeta.cloudSyncVersion) {
+        saveWorkspaceMeta({ ...currentMeta, cloudSyncVersion: nextCloudVer });
+      }
+      void savedSettings;
+    } else if ((canEditTeachingData || canManageTokens) && payload.settings && typeof payload.settings === 'object') {
+      const settingsPatch: Partial<SeedSettings> = {};
+      if (canManageTokens && payload.settings.globalToken !== undefined) {
+        const nextToken = String(payload.settings.globalToken || '').trim().toUpperCase().slice(0, 40);
+        if (nextToken) {
+          settingsPatch.globalToken = nextToken;
+        }
+      }
+      if (canEditTeachingData && Array.isArray(payload.settings.subjects)) {
+        const seenSubj = new Set<string>();
+        const cleanSubjects: string[] = [];
+        for (const rawSubj of payload.settings.subjects) {
+          const clean = String(rawSubj || '').trim().slice(0, 80);
+          if (!clean) continue;
+          const lower = clean.toLowerCase();
+          if (seenSubj.has(lower)) continue;
+          seenSubj.add(lower);
+          cleanSubjects.push(clean);
+          if (cleanSubjects.length >= 100) break;
+        }
+        if (cleanSubjects.length > 0) {
+          settingsPatch.subjects = cleanSubjects;
+        }
+      }
+      if (Object.keys(settingsPatch).length > 0) {
+        settingsPatch.settingsUpdatedAt = nowIso;
+        saveSettings(settingsPatch);
       }
     }
 
@@ -661,14 +883,15 @@ export function syncAdminFullState(
       const existingById = new Map(existingRows.map((r) => [r.id, r]));
       const incomingIds = new Set<string>();
       const delAuthForUser = db.prepare('DELETE FROM auth_sessions WHERE user_id = ?');
+      const classesToResequence = new Set<string>();
 
       const upsertUser = db.prepare(`
         INSERT INTO users (
           id, role, roles_json, username, password_hash, password_is_nisn, pin_display,
           name, nis, nisn, class_name, no_absen, tempat_lahir, tanggal_lahir,
           email, foto, alamat, no_hp, jenis_kelamin, status_siswa, wali_kelas,
-          guru_bk, tahun_ajaran, category, extra_time_pct, assigned_packages_json, sort_order
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          guru_bk, tahun_ajaran, category, ruang, sesi, extra_time_pct, assigned_packages_json, sort_order
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           role = excluded.role,
           roles_json = excluded.roles_json,
@@ -693,6 +916,8 @@ export function syncAdminFullState(
           guru_bk = excluded.guru_bk,
           tahun_ajaran = excluded.tahun_ajaran,
           category = excluded.category,
+          ruang = excluded.ruang,
+          sesi = excluded.sesi,
           extra_time_pct = excluded.extra_time_pct,
           assigned_packages_json = excluded.assigned_packages_json,
           sort_order = excluded.sort_order
@@ -785,6 +1010,12 @@ export function syncAdminFullState(
         let pwHash = prev ? prev.password_hash : '';
         let pwIsNisn = prev ? prev.password_is_nisn : isPureStudent ? 1 : 0;
         let pinDisp = prev ? prev.pin_display : String(u.pin || '').trim();
+        const incomingVerifier =
+          isFullAdmin &&
+          typeof u.authVerifier === 'string' &&
+          /^[a-f0-9]{16,64}:[a-f0-9]{64,256}$/i.test(u.authVerifier.trim())
+            ? u.authVerifier.trim()
+            : '';
 
         if (userId === 'adm_1' && !u.newPassword) {
           pwHash = prev ? prev.password_hash : '';
@@ -817,6 +1048,10 @@ export function syncAdminFullState(
             pwIsNisn = isPureStudent && nisn && explicitPw === nisn ? 1 : 0;
             pinDisp = isPureStudent ? String(u.pin || explicitPw) : '';
           }
+        } else if (incomingVerifier && (!prev || !prev.password_hash)) {
+          pwHash = incomingVerifier;
+          pwIsNisn = 0;
+          pinDisp = hasStaff ? '' : String(u.pin || '');
         } else if (!prev && isPureStudent) {
           const fallbackPw = nisn || String(u.pin || '').trim() || nis || '123456';
           pwHash = hashPassword(fallbackPw);
@@ -843,6 +1078,35 @@ export function syncAdminFullState(
           }
         }
 
+        const nextClassName = String(u.className || '').trim();
+        const nextActive = nextStatus.toLowerCase() === 'aktif';
+        let nextNoAbsen = String(u.noAbsen || '').trim();
+        if (hasStudent && !nextActive) {
+          nextNoAbsen = '';
+        }
+
+        if (prev) {
+          const prevHadStudent = hasUserRole(prev, 'student');
+          const prevActive = String(prev.status_siswa || 'Aktif').trim().toLowerCase() === 'aktif';
+          const prevClass = String(prev.class_name || '').trim();
+          const prevAbsen = String(prev.no_absen || '').trim();
+          if (
+            (prevHadStudent || hasStudent) &&
+            (prevHadStudent !== hasStudent ||
+              prevActive !== nextActive ||
+              prevClass !== nextClassName ||
+              (!nextActive && prevAbsen !== ''))
+          ) {
+            if (prevHadStudent && prevClass && prevClass !== '-') classesToResequence.add(prevClass);
+            if (hasStudent && nextClassName && nextClassName !== '-') classesToResequence.add(nextClassName);
+            if (hasStudent && nextActive && prevClass && prevClass !== nextClassName && nextNoAbsen === prevAbsen) {
+              nextNoAbsen = '';
+            }
+          }
+        } else if (hasStudent && nextClassName && nextClassName !== '-' && (!nextActive || !nextNoAbsen)) {
+          classesToResequence.add(nextClassName);
+        }
+
         upsertUser.run(
           userId,
           primaryRole,
@@ -855,7 +1119,7 @@ export function syncAdminFullState(
           nis,
           nisn,
           String(u.className || ''),
-          String(u.noAbsen || ''),
+          nextNoAbsen,
           String(u.tempatLahir || ''),
           String(u.tanggalLahir || ''),
           String(u.email || ''),
@@ -868,6 +1132,8 @@ export function syncAdminFullState(
           String(u.guruBk || ''),
           String(u.tahunAjaran || ''),
           String(u.category || defaultCategoryForRole(primaryRole)),
+          String(u.ruang || '').trim().slice(0, 80),
+          String(u.sesi || '').trim().slice(0, 40),
           hasStudent ? (Number(u.extraTimePct) || 0) : 0,
           JSON.stringify(Array.isArray(u.assignedPackages) ? u.assignedPackages : []),
           idx
@@ -882,11 +1148,19 @@ export function syncAdminFullState(
           ? delUsers.has(r.id) && !incomingIds.has(r.id)
           : !incomingIds.has(r.id);
         if (shouldDelete) {
+          if (hasUserRole(r, 'student')) {
+            const cls = String(r.class_name || '').trim();
+            if (cls && cls !== '-') classesToResequence.add(cls);
+          }
           delUser.run(r.id);
           delAuthForUser.run(r.id);
           deletedUserIds.add(r.id);
         }
       });
+
+      if (classesToResequence.size > 0) {
+        resequenceClassAbsenInDb(Array.from(classesToResequence));
+      }
     }
 
     if (canEditTeachingData && Array.isArray(payload.packages)) {
@@ -903,7 +1177,7 @@ export function syncAdminFullState(
         if (!p || !p.id) return;
         const pkgId = String(p.id);
         incomingPkgIds.add(pkgId);
-        upsertPkg.run(pkgId, JSON.stringify(p), idx);
+        upsertPkg.run(pkgId, JSON.stringify(normalizePackageRecord(p)), idx);
       });
 
       const delPkgStmt = db.prepare('DELETE FROM packages WHERE id = ?');
@@ -918,7 +1192,7 @@ export function syncAdminFullState(
           deletedPackageIds.add(row.id);
         }
       });
-    } else if (!canEditTeachingData && canManageExamOps && Array.isArray(payload.packages)) {
+    } else if (!canEditTeachingData && canManageTokens && Array.isArray(payload.packages)) {
       const incomingById = new Map<string, any>();
       payload.packages.forEach((p: any) => {
         if (p && p.id) incomingById.set(String(p.id), p);
@@ -932,11 +1206,30 @@ export function syncAdminFullState(
         if (!inc) return;
         try {
           const parsed = JSON.parse(row.data_json);
-          const nextMode = inc.tokenMode === 'custom' ? 'custom' : 'global';
-          const nextCustom = typeof inc.customToken === 'string' ? inc.customToken.trim().toUpperCase().slice(0, 40) : parsed.customToken;
-          if (parsed.tokenMode !== nextMode || parsed.customToken !== nextCustom) {
+          const nextMode =
+            inc.tokenMode === 'custom' || inc.tokenMode === 'per_target' ? inc.tokenMode : 'global';
+          const nextCustom =
+            typeof inc.customToken === 'string'
+              ? inc.customToken.trim().toUpperCase().slice(0, 40)
+              : parsed.customToken;
+          const nextClassTokens =
+            inc.targetClassTokens !== undefined
+              ? normalizePackageTokenMap(inc.targetClassTokens, false)
+              : normalizePackageTokenMap(parsed.targetClassTokens, false);
+          const nextStudentTokens =
+            inc.targetStudentTokens !== undefined
+              ? normalizePackageTokenMap(inc.targetStudentTokens, true)
+              : normalizePackageTokenMap(parsed.targetStudentTokens, true);
+          const changed =
+            parsed.tokenMode !== nextMode ||
+            parsed.customToken !== nextCustom ||
+            JSON.stringify(parsed.targetClassTokens || {}) !== JSON.stringify(nextClassTokens) ||
+            JSON.stringify(parsed.targetStudentTokens || {}) !== JSON.stringify(nextStudentTokens);
+          if (changed) {
             parsed.tokenMode = nextMode;
             parsed.customToken = nextCustom;
+            parsed.targetClassTokens = nextClassTokens;
+            parsed.targetStudentTokens = nextStudentTokens;
             updPkgToken.run(JSON.stringify(parsed), row.id);
           }
         } catch {
@@ -1029,24 +1322,42 @@ export function syncAdminFullState(
           const incomingMs = Date.parse(incomingUpdatedAt) || 0;
           if (incomingMs <= existingMs) return;
 
+          if (!canEditTeachingData && existingParsed) {
+            const safeSession = {
+              ...existingParsed,
+              id: existingRow.id,
+              status: s.status === 'Terkunci' ? 'Terkunci' : existingParsed.status === 'Terkunci' ? 'Sedang Ujian' : existingParsed.status,
+              violations: Number.isFinite(Number(s.violations)) ? Number(s.violations) : existingParsed.violations,
+              violationEpoch: Number.isFinite(Number(s.violationEpoch))
+                ? Math.max(Number(existingParsed.violationEpoch) || 0, Number(s.violationEpoch))
+                : existingParsed.violationEpoch,
+              violationLogs: Array.isArray(s.violationLogs) ? s.violationLogs : existingParsed.violationLogs,
+              updatedAt: incomingUpdatedAt
+            };
+            upsertSess.run(existingRow.id, existingRow.student_id, existingRow.package_id, JSON.stringify(safeSession), incomingUpdatedAt);
+            return;
+          }
+
           upsertSess.run(existingRow.id, stuId, pkgId, JSON.stringify({ ...s, id: existingRow.id }), incomingUpdatedAt);
           return;
         }
 
-        upsertSess.run(sessId, stuId, pkgId, JSON.stringify(s), incomingUpdatedAt);
+        if (canEditTeachingData) {
+          upsertSess.run(sessId, stuId, pkgId, JSON.stringify(s), incomingUpdatedAt);
+        }
       });
 
       const delSessStmt = db.prepare('DELETE FROM sessions WHERE id = ?');
       existingSessionRows.forEach((row) => {
         const cascadeDeleted = deletedUserIds.has(row.student_id) || deletedPackageIds.has(row.package_id);
-        const explicitTarget = explicitDeletes && delSessions.has(row.id) && !incomingSessIds.has(row.id);
+        const explicitTarget = canResetExam && explicitDeletes && delSessions.has(row.id) && !incomingSessIds.has(row.id);
         if (cascadeDeleted || explicitTarget) {
           delSessStmt.run(row.id);
         }
       });
     }
 
-    if (Array.isArray(payload.results)) {
+    if (canEditTeachingData && Array.isArray(payload.results)) {
       const existingResultRows = db
         .prepare('SELECT id, student_id, package_id, data_json, submitted_at FROM results')
         .all() as Array<{
@@ -1126,7 +1437,7 @@ export function syncAdminFullState(
         upsertBc.run(bcId, JSON.stringify(b), String(b.createdAt || new Date().toISOString()));
       });
 
-      if (explicitDeletes && delBroadcasts.size > 0) {
+      if (canResetExam && explicitDeletes && delBroadcasts.size > 0) {
         const delBcStmt = db.prepare('DELETE FROM broadcasts WHERE id = ?');
         existingBcRows.forEach((row) => {
           if (delBroadcasts.has(row.id) && !incomingBcIds.has(row.id)) {
@@ -1134,6 +1445,15 @@ export function syncAdminFullState(
           }
         });
       }
+    }
+
+    const overrideMs = isCloudPull && Number(payload?.dataUpdatedAtMs) > 0
+      ? Number(payload.dataUpdatedAtMs)
+      : undefined;
+    markWorkspaceModified(overrideMs);
+
+    if (!isFullAdmin) {
+      saveSettings({ settingsUpdatedAt: nowIso });
     }
 
     db.exec('COMMIT;');
@@ -1145,6 +1465,64 @@ export function syncAdminFullState(
   }
 }
 
+export function resequenceClassAbsenInDb(targetClassNames?: string[]): number {
+  const allRows = getAllUserRows();
+  const classList = Array.isArray(targetClassNames) && targetClassNames.length > 0
+    ? Array.from(new Set(targetClassNames.map((c) => String(c || '').trim()).filter((c) => c && c !== '-')))
+    : Array.from(new Set(
+        allRows
+          .filter((r) => hasUserRole(r, 'student'))
+          .map((r) => String(r.class_name || '').trim())
+          .filter((c) => c && c !== '-')
+      ));
+  if (classList.length === 0) return 0;
+
+  let adjustedCount = 0;
+  const updAbsen = db.prepare('UPDATE users SET no_absen = ? WHERE id = ?');
+
+  classList.forEach((cls) => {
+    const classStudents = allRows.filter(
+      (r) => hasUserRole(r, 'student') && String(r.class_name || '').trim() === cls
+    );
+    if (classStudents.length === 0) return;
+
+    const activeRows: DbUserRow[] = [];
+    classStudents.forEach((r) => {
+      const isAct = String(r.status_siswa || 'Aktif').trim().toLowerCase() === 'aktif';
+      if (isAct) {
+        activeRows.push(r);
+      } else if (String(r.no_absen || '').trim() !== '') {
+        updAbsen.run('', r.id);
+        adjustedCount += 1;
+      }
+    });
+
+    const useZeroPad = activeRows.some((r) => /^\s*0\d\s*$/.test(String(r.no_absen || '')));
+    activeRows.sort((a, b) => {
+      const na = parseInt(String(a.no_absen || '').trim(), 10);
+      const nb = parseInt(String(b.no_absen || '').trim(), 10);
+      const va = Number.isFinite(na) && na > 0 ? na : Number.MAX_SAFE_INTEGER;
+      const vb = Number.isFinite(nb) && nb > 0 ? nb : Number.MAX_SAFE_INTEGER;
+      if (va !== vb) return va - vb;
+      const cmpName = String(a.name || '').localeCompare(String(b.name || ''), 'id', { sensitivity: 'base' });
+      if (cmpName !== 0) return cmpName;
+      const cmpNis = String(a.nis || '').localeCompare(String(b.nis || ''), 'id');
+      if (cmpNis !== 0) return cmpNis;
+      return (a.sort_order || 0) - (b.sort_order || 0);
+    });
+
+    activeRows.forEach((r, idx) => {
+      const nextNo = useZeroPad ? String(idx + 1).padStart(2, '0') : String(idx + 1);
+      if (String(r.no_absen || '').trim() !== nextNo) {
+        updAbsen.run(nextNo, r.id);
+        adjustedCount += 1;
+      }
+    });
+  });
+
+  return adjustedCount;
+}
+
 export function activateStudentsToNisNisn(studentIds?: string[]): {
   updatedCount: number;
   users: ApiUser[];
@@ -1153,6 +1531,7 @@ export function activateStudentsToNisNisn(studentIds?: string[]): {
   const targetSet =
     Array.isArray(studentIds) && studentIds.length > 0 ? new Set(studentIds) : null;
   let updatedCount = 0;
+  const affectedClasses = new Set<string>();
 
   db.exec('BEGIN IMMEDIATE;');
   try {
@@ -1163,12 +1542,23 @@ export function activateStudentsToNisNisn(studentIds?: string[]): {
     `);
     rows.forEach((r, idx) => {
       if (targetSet && !targetSet.has(r.id)) return;
+      const wasActive = String(r.status_siswa || 'Aktif').trim().toLowerCase() === 'aktif';
       const nis = String(r.nis || '').trim() || String(24001 + idx);
       const nisn = String(r.nisn || '').trim() || nis;
       const username = resolveUniqueUsername(nis, r.id);
       upd.run(username, hashPassword(nisn), nisn, nis, nisn, r.id);
+      if (!wasActive && r.class_name && String(r.class_name).trim() !== '-') {
+        affectedClasses.add(String(r.class_name).trim());
+      }
       updatedCount += 1;
     });
+    if (affectedClasses.size > 0) {
+      resequenceClassAbsenInDb(Array.from(affectedClasses));
+    }
+    if (updatedCount > 0) {
+      markWorkspaceModified();
+      saveSettings({ settingsUpdatedAt: new Date().toISOString() });
+    }
     db.exec('COMMIT;');
   } catch (err) {
     db.exec('ROLLBACK;');
@@ -1188,20 +1578,23 @@ export function createBroadcastRecord(input: {
   id?: string;
   targetId: string;
   message: string;
+  sender?: string;
   createdAt?: string;
-}): { id: string; targetId: string; message: string; createdAt: string } {
+}): { id: string; targetId: string; message: string; sender: string; createdAt: string } {
   const id = String(input.id || `bc_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`).trim();
   const targetId = String(input.targetId || 'ALL').trim() || 'ALL';
   const message = String(input.message || '').trim().slice(0, 1000);
+  const sender = String(input.sender || 'Admin CBT').trim().slice(0, 160) || 'Admin CBT';
   const createdAt = String(input.createdAt || new Date().toISOString());
-  const record = { id, targetId, message, createdAt };
+  const record = { id, targetId, message, sender, createdAt };
   db.prepare(
     `INSERT INTO broadcasts (id, data_json, created_at)
      VALUES (?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, created_at = excluded.created_at`
   ).run(id, JSON.stringify(record), createdAt);
+  markWorkspaceModified();
   bumpStateVersion();
-  checkpointDatabase('PASSIVE');
+  checkpointDatabase('TRUNCATE');
   return record;
 }
 
@@ -1217,7 +1610,7 @@ export function updateGlobalTokenConfig(input: {
 
   db.exec('BEGIN IMMEDIATE;');
   try {
-    saveSettings({ globalToken: nextToken });
+    saveSettings({ globalToken: nextToken, settingsUpdatedAt: new Date().toISOString() });
     if (input.syncAllPackages) {
       const pkgRows = db
         .prepare('SELECT id, data_json FROM packages ORDER BY sort_order ASC, rowid ASC')
@@ -1226,8 +1619,14 @@ export function updateGlobalTokenConfig(input: {
       pkgRows.forEach((row) => {
         try {
           const parsed = JSON.parse(row.data_json);
-          if (parsed.tokenMode !== 'global') {
+          const hasClassOverrides =
+            parsed.targetClassTokens && Object.keys(parsed.targetClassTokens).length > 0;
+          const hasStudentOverrides =
+            parsed.targetStudentTokens && Object.keys(parsed.targetStudentTokens).length > 0;
+          if (parsed.tokenMode !== 'global' || hasClassOverrides || hasStudentOverrides) {
             parsed.tokenMode = 'global';
+            parsed.targetClassTokens = {};
+            parsed.targetStudentTokens = {};
             updPkg.run(JSON.stringify(parsed), row.id);
           }
         } catch {
@@ -1235,13 +1634,14 @@ export function updateGlobalTokenConfig(input: {
         }
       });
     }
+    markWorkspaceModified();
     db.exec('COMMIT;');
   } catch (err) {
     db.exec('ROLLBACK;');
     throw err;
   }
   bumpStateVersion();
-  checkpointDatabase('PASSIVE');
+  checkpointDatabase('TRUNCATE');
   return {
     globalToken: nextToken,
     packages: getAllPackages()
@@ -1251,6 +1651,7 @@ export function updateGlobalTokenConfig(input: {
 export function resetDatabaseToSeedPreservingAdmin(): void {
   const admRow = getUserRowById('adm_1');
   const preservedHash = admRow ? admRow.password_hash : '';
+  const resetTs = Date.now();
 
   db.exec('BEGIN IMMEDIATE;');
   try {
@@ -1261,7 +1662,10 @@ export function resetDatabaseToSeedPreservingAdmin(): void {
     db.prepare('DELETE FROM results').run();
     db.prepare('DELETE FROM broadcasts').run();
 
-    saveSettings(createSeedSettings());
+    const seedSettings = createSeedSettings();
+    db.prepare(
+      'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
+    ).run('app', JSON.stringify(seedSettings));
 
     const seedUsers = createSeedUsers();
     const insUser = db.prepare(`
@@ -1269,8 +1673,8 @@ export function resetDatabaseToSeedPreservingAdmin(): void {
         id, role, roles_json, username, password_hash, password_is_nisn, pin_display,
         name, nis, nisn, class_name, no_absen, tempat_lahir, tanggal_lahir,
         email, foto, alamat, no_hp, jenis_kelamin, status_siswa, wali_kelas,
-        guru_bk, tahun_ajaran, category, extra_time_pct, assigned_packages_json, sort_order
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        guru_bk, tahun_ajaran, category, ruang, sesi, extra_time_pct, assigned_packages_json, sort_order
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     seedUsers.forEach((u, idx) => {
       const roles = normalizeUserRoles(u.roles, u.role);
@@ -1306,6 +1710,8 @@ export function resetDatabaseToSeedPreservingAdmin(): void {
         u.guruBk || '',
         u.tahunAjaran || '2026/2027',
         u.category,
+        u.ruang || '',
+        u.sesi || '',
         u.extraTimePct,
         JSON.stringify(u.assignedPackages || []),
         idx
@@ -1323,6 +1729,12 @@ export function resetDatabaseToSeedPreservingAdmin(): void {
     db.prepare(
       'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
     ).run('seed_initialized_v1', '"1"');
+    saveWorkspaceMeta({
+      initializedByUser: false,
+      dataUpdatedAtMs: 0,
+      lastResetAtMs: resetTs,
+      cloudSyncVersion: '',
+    });
 
     db.exec('COMMIT;');
     bumpStateVersion();
@@ -1333,7 +1745,83 @@ export function resetDatabaseToSeedPreservingAdmin(): void {
   }
 }
 
-// --- Shared CBT Domain Logic (Targeting, Schedule, Scoring) ---
+// --- Shared CBT Domain Logic (Targeting, Token Resolution, Schedule, Scoring) ---
+export function normalizePackageTokenMap(rawMap: unknown, isStudentMap = false): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return out;
+  const seenLower = new Set<string>();
+  Object.entries(rawMap as Record<string, unknown>).forEach(([rawKey, rawVal]) => {
+    const key = isStudentMap
+      ? String(rawKey || '').trim().slice(0, 128)
+      : String(rawKey || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const tok = String(rawVal || '').trim().toUpperCase().slice(0, 40);
+    if (!key || !tok) return;
+    const dedupeKey = isStudentMap ? key : key.toLowerCase();
+    if (seenLower.has(dedupeKey)) return;
+    seenLower.add(dedupeKey);
+    out[key] = tok;
+  });
+  return out;
+}
+
+export function normalizePackageRecord(pkg: any): any {
+  if (!pkg || typeof pkg !== 'object') return pkg;
+  const tokenMode =
+    pkg.tokenMode === 'custom' || pkg.tokenMode === 'per_target' ? pkg.tokenMode : 'global';
+  const targetMode =
+    pkg.targetMode === 'ALL' || pkg.targetMode === 'CUSTOM' ? pkg.targetMode : 'MANUAL';
+  return {
+    ...pkg,
+    tokenMode,
+    customToken: String(pkg.customToken || '').trim().toUpperCase().slice(0, 40),
+    targetMode,
+    targetClasses: Array.isArray(pkg.targetClasses)
+      ? pkg.targetClasses.map((c: unknown) => String(c || '').replace(/\s+/g, ' ').trim()).filter(Boolean)
+      : [],
+    targetStudentIds: Array.isArray(pkg.targetStudentIds)
+      ? pkg.targetStudentIds.map((id: unknown) => String(id || '').trim()).filter(Boolean)
+      : [],
+    targetClassTokens: normalizePackageTokenMap(pkg.targetClassTokens, false),
+    targetStudentTokens: normalizePackageTokenMap(pkg.targetStudentTokens, true),
+    shuffleQuestions: Boolean(pkg.shuffleQuestions),
+    shuffleOptions: Boolean(pkg.shuffleOptions),
+    enforceEndTime: Boolean(pkg.enforceEndTime),
+    requireFullscreen: Boolean(pkg.requireFullscreen),
+  };
+}
+
+export function resolveExpectedPackageToken(
+  pkg: any,
+  stu: Pick<ApiUser, 'id' | 'className'> | null | undefined,
+  settings: Pick<SeedSettings, 'globalToken'>
+): { token: string; source: 'student' | 'class' | 'custom' | 'global' } {
+  const stuId = String(stu?.id || '').trim();
+  const stuTokens = normalizePackageTokenMap(pkg?.targetStudentTokens, true);
+  if (stuId && stuTokens[stuId]) {
+    return { token: stuTokens[stuId], source: 'student' };
+  }
+
+  const stuClsNorm = String(stu?.className || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (stuClsNorm) {
+    const clsTokens = normalizePackageTokenMap(pkg?.targetClassTokens, false);
+    for (const [clsKey, tok] of Object.entries(clsTokens)) {
+      if (clsKey.replace(/\s+/g, ' ').trim().toLowerCase() === stuClsNorm && tok) {
+        return { token: tok, source: 'class' };
+      }
+    }
+  }
+
+  const customTok = String(pkg?.customToken || '').trim().toUpperCase();
+  if ((pkg?.tokenMode === 'custom' || pkg?.tokenMode === 'per_target') && customTok) {
+    return { token: customTok, source: 'custom' };
+  }
+
+  return {
+    token: String(settings?.globalToken || 'AKM26X').trim().toUpperCase(),
+    source: 'global',
+  };
+}
+
 export function isPackageKeyVisible(pkg: any, settings: SeedSettings): boolean {
   if (pkg && (pkg.showKey === 'show' || pkg.showKey === true)) return true;
   if (pkg && (pkg.showKey === 'hide' || pkg.showKey === false)) return false;
@@ -1372,23 +1860,73 @@ export function isQuestionVisibleToStudent(q: any, stu: ApiUser): boolean {
   return matchCls || matchStu;
 }
 
-export function getNowWibHHMM(): string {
+export function getNowWibClock(): { hhmm: string; secondsOfDay: number } {
   try {
     const parts = new Intl.DateTimeFormat('en-GB', {
       timeZone: 'Asia/Jakarta',
       hour: '2-digit',
       minute: '2-digit',
+      second: '2-digit',
       hour12: false
     }).formatToParts(new Date());
-    const hh = parts.find((p) => p.type === 'hour')?.value || '00';
+    const hhRaw = parts.find((p) => p.type === 'hour')?.value || '00';
+    const hh = hhRaw === '24' ? '00' : hhRaw;
     const mm = parts.find((p) => p.type === 'minute')?.value || '00';
-    return `${hh === '24' ? '00' : hh}:${mm}`;
+    const ss = parts.find((p) => p.type === 'second')?.value || '00';
+    return {
+      hhmm: `${hh}:${mm}`,
+      secondsOfDay: Number(hh) * 3600 + Number(mm) * 60 + Number(ss)
+    };
   } catch {
     const d = new Date(Date.now() + 7 * 60 * 60 * 1000);
-    return (
-      String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0')
-    );
+    const hh = d.getUTCHours();
+    const mm = d.getUTCMinutes();
+    const ss = d.getUTCSeconds();
+    return {
+      hhmm: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`,
+      secondsOfDay: hh * 3600 + mm * 60 + ss
+    };
   }
+}
+
+export function getNowWibHHMM(): string {
+  return getNowWibClock().hhmm;
+}
+
+export function parseHHMMToSeconds(hhmm: string, isEnd = false): number {
+  const m = String(hhmm || '').trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return isEnd ? 86399 : 0;
+  const h = Math.max(0, Math.min(23, Number(m[1])));
+  const min = Math.max(0, Math.min(59, Number(m[2])));
+  return h * 3600 + min * 60 + (isEnd ? 59 : 0);
+}
+
+export function capRemainingSecondsWithEndTime(
+  pkg: any,
+  baseSeconds: number
+): { remainingSeconds: number; cappedByEndTime: boolean } {
+  const safeBase = Math.max(0, Math.floor(baseSeconds));
+  if (!pkg || !pkg.enforceEndTime) {
+    return { remainingSeconds: safeBase, cappedByEndTime: false };
+  }
+  const start = pkg.startTime || '00:00';
+  const end = pkg.endTime || '23:59';
+  const { secondsOfDay } = getNowWibClock();
+  const startSec = parseHHMMToSeconds(start, false);
+  const endSec = parseHHMMToSeconds(end, true);
+  let secondsUntilEnd = 0;
+  if (start <= end) {
+    secondsUntilEnd = Math.max(0, endSec - secondsOfDay);
+  } else {
+    secondsUntilEnd =
+      secondsOfDay >= startSec
+        ? 86400 - secondsOfDay + endSec
+        : Math.max(0, endSec - secondsOfDay);
+  }
+  if (secondsUntilEnd < safeBase) {
+    return { remainingSeconds: Math.max(0, secondsUntilEnd), cappedByEndTime: true };
+  }
+  return { remainingSeconds: safeBase, cappedByEndTime: false };
 }
 
 export function isScheduleOpen(pkg: any): boolean {
@@ -1399,6 +1937,52 @@ export function isScheduleOpen(pkg: any): boolean {
   return now >= start || now <= end;
 }
 
+export function deterministicShuffleQuestions(questions: any[], seedStr: string): any[] {
+  const arr = [...questions];
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < seedStr.length; i++) {
+    h ^= seedStr.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const rand = () => {
+    h = (h + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(h ^ (h >>> 15), 1 | h);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+export function orderQuestionsByIds(questions: any[], questionIds: unknown): any[] {
+  if (!Array.isArray(questionIds) || questionIds.length === 0) return questions;
+  const byId = new Map(questions.map((q) => [String(q.id), q]));
+  const ordered: any[] = [];
+  const seen = new Set<string>();
+  questionIds.forEach((rawId) => {
+    const id = String(rawId || '');
+    const found = byId.get(id);
+    if (found && !seen.has(id)) {
+      ordered.push(found);
+      seen.add(id);
+    }
+  });
+  questions.forEach((q) => {
+    if (!seen.has(String(q.id))) {
+      ordered.push(q);
+    }
+  });
+  return ordered;
+}
+
+export function normalizeShortAnswerText(val: unknown, caseSensitive = false): string {
+  const s = String(val ?? '').trim().replace(/\s+/g, ' ');
+  return caseSensitive ? s : s.toLowerCase();
+}
+
 export function isQuestionAnswered(q: any, ans: any): boolean {
   if (ans === undefined || ans === null) return false;
   if (q.type === 'PG_SINGLE' || q.type === 'ANALYTICAL') return typeof ans === 'number';
@@ -1406,6 +1990,9 @@ export function isQuestionAnswered(q: any, ans: any): boolean {
   if (q.type === 'TRUE_FALSE') return Array.isArray(ans) && ans.some((v) => v === true || v === false);
   if (q.type === 'MATCHING') {
     return Array.isArray(ans) && ans.some((v) => v !== '' && v !== null && v !== undefined);
+  }
+  if (q.type === 'SHORT_ANSWER' || q.type === 'ESSAY') {
+    return typeof ans === 'string' && ans.trim().length > 0;
   }
   return false;
 }
@@ -1442,25 +2029,196 @@ export function gradeQuestion(q: any, ans: any): number {
     });
     return hits / pairs.length;
   }
+  if (q.type === 'SHORT_ANSWER') {
+    const rawList: string[] = Array.isArray(q.acceptedAnswers)
+      ? q.acceptedAnswers
+      : (typeof q.answer === 'string' && q.answer ? [q.answer] : []);
+    const caseSensitive = Boolean(q.caseSensitive);
+    const stuNorm = normalizeShortAnswerText(ans, caseSensitive);
+    if (!stuNorm) return 0;
+    return rawList.some((acc) => normalizeShortAnswerText(acc, caseSensitive) === stuNorm) ? 1 : 0;
+  }
+  if (q.type === 'ESSAY') {
+    return 0;
+  }
   return 0;
 }
 
 export function computeExamResult(questions: any[], answers: Record<string, any>) {
   let totalPoints = 0;
+  let needsManualReview = false;
   const breakdown = questions.map((q) => {
+    const answered = isQuestionAnswered(q, answers[q.id]);
     const pts = gradeQuestion(q, answers[q.id]);
     totalPoints += pts;
-    return { questionId: q.id, earned: Number(pts.toFixed(2)) };
+    const isEssay = q.type === 'ESSAY';
+    if (isEssay) needsManualReview = true;
+    return {
+      questionId: q.id,
+      earned: Number(pts.toFixed(2)),
+      answered,
+      ...(isEssay ? { needsManualReview: true, manualGraded: false } : {})
+    };
   });
   const finalScore =
     questions.length > 0 ? Number(((totalPoints / questions.length) * 100).toFixed(1)) : 0;
-  return { score: finalScore, breakdown };
+  return { score: finalScore, breakdown, needsManualReview };
+}
+
+export function gradeResultEssayItems(
+  resultId: string,
+  grades: Record<string, { earnedPct: number; teacherNote?: string }>,
+  actorName: string
+): any | null {
+  const row = db.prepare('SELECT id, data_json FROM results WHERE id = ?').get(resultId) as
+    | { id: string; data_json: string }
+    | undefined;
+  if (!row) return null;
+  const parsed = JSON.parse(row.data_json);
+  const stuRow = getUserRowById(String(parsed.studentId || ''));
+  const stu = stuRow ? rowToApiUser(stuRow) : null;
+  const qs = getAllQuestions().filter(
+    (q) => q.packageId === parsed.packageId && (!stu || isQuestionVisibleToStudent(q, stu))
+  );
+  const existingBreakdown: any[] = Array.isArray(parsed.breakdown) ? parsed.breakdown : [];
+  const byQId = new Map(existingBreakdown.map((b: any) => [String(b.questionId), b]));
+  const orderedQuestions = qs.length > 0
+    ? qs
+    : existingBreakdown.map((b: any) => ({ id: b.questionId, type: 'ESSAY' }));
+
+  let totalPoints = 0;
+  let anyPending = false;
+  const updatedBreakdown = orderedQuestions.map((q: any) => {
+    const prevBd = byQId.get(String(q.id));
+    const ans = parsed.answers ? parsed.answers[q.id] : undefined;
+    const baseEarned = prevBd ? Number(prevBd.earned) || 0 : gradeQuestion(q, ans);
+    const gradeInput = grades[String(q.id)];
+    if (q.type === 'ESSAY' || (prevBd && (prevBd.needsManualReview !== undefined || prevBd.manualGraded !== undefined))) {
+      if (gradeInput && Number.isFinite(Number(gradeInput.earnedPct))) {
+        const clampedPct = Math.max(0, Math.min(100, Number(gradeInput.earnedPct)));
+        const earned = Number((clampedPct / 100).toFixed(2));
+        totalPoints += earned;
+        return {
+          ...(prevBd || {}),
+          questionId: q.id,
+          answered: prevBd ? Boolean(prevBd.answered) : isQuestionAnswered(q, ans),
+          earned,
+          needsManualReview: false,
+          manualGraded: true,
+          teacherNote: String(gradeInput.teacherNote || '').trim().slice(0, 500)
+        };
+      }
+      if (prevBd?.needsManualReview) anyPending = true;
+      totalPoints += baseEarned;
+      return prevBd || { questionId: q.id, earned: baseEarned, answered: isQuestionAnswered(q, ans), needsManualReview: true, manualGraded: false };
+    }
+    totalPoints += baseEarned;
+    return prevBd || { questionId: q.id, earned: baseEarned, answered: isQuestionAnswered(q, ans) };
+  });
+
+  const nextScore =
+    updatedBreakdown.length > 0
+      ? Number(((totalPoints / updatedBreakdown.length) * 100).toFixed(1))
+      : Number(parsed.score) || 0;
+  const nowIso = new Date().toISOString();
+  const updated = {
+    ...parsed,
+    breakdown: updatedBreakdown,
+    score: nextScore,
+    needsManualReview: anyPending,
+    editedAt: nowIso,
+    editedBy: actorName
+  };
+
+  db.prepare('UPDATE results SET data_json = ? WHERE id = ?').run(JSON.stringify(updated), resultId);
+  markWorkspaceModified();
+  bumpStateVersion();
+  checkpointDatabase('TRUNCATE');
+  return updated;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  createdAt: string;
+  actorId: string;
+  actorName: string;
+  actorRole: string;
+  action: string;
+  target: string;
+  details: Record<string, any>;
+}
+
+export function recordAuditLog(entry: {
+  actorId: string;
+  actorName: string;
+  actorRole: string;
+  action: string;
+  target?: string;
+  details?: Record<string, any>;
+}): void {
+  try {
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO audit_logs (created_at, actor_id, actor_name, actor_role, action, target, details_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      nowIso,
+      String(entry.actorId || 'system').slice(0, 128),
+      String(entry.actorName || 'System').slice(0, 160),
+      String(entry.actorRole || 'system').slice(0, 64),
+      String(entry.action || 'UNKNOWN').slice(0, 80),
+      String(entry.target || '').slice(0, 200),
+      JSON.stringify(entry.details || {}).slice(0, 2000)
+    );
+    db.exec('DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1500)');
+  } catch (err) {
+    console.warn('Audit log write warning:', err);
+  }
+}
+
+export function getAuditLogs(limit = 150): AuditLogEntry[] {
+  const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+  const rows = db
+    .prepare(
+      'SELECT id, created_at, actor_id, actor_name, actor_role, action, target, details_json FROM audit_logs ORDER BY id DESC LIMIT ?'
+    )
+    .all(safeLimit) as Array<{
+    id: number;
+    created_at: string;
+    actor_id: string;
+    actor_name: string;
+    actor_role: string;
+    action: string;
+    target: string;
+    details_json: string;
+  }>;
+  return rows.map((r) => {
+    let details: Record<string, any> = {};
+    try {
+      details = JSON.parse(r.details_json || '{}');
+    } catch {
+      details = {};
+    }
+    return {
+      id: Number(r.id),
+      createdAt: r.created_at,
+      actorId: r.actor_id,
+      actorName: r.actor_name,
+      actorRole: r.actor_role,
+      action: r.action,
+      target: r.target,
+      details
+    };
+  });
 }
 
 export function sanitizeQuestionForExam(q: any) {
   const clone = JSON.parse(JSON.stringify(q));
   delete clone.answer;
   delete clone.explanation;
+  delete clone.acceptedAnswers;
+  delete clone.caseSensitive;
+  delete clone.rubric;
   if (Array.isArray(clone.statements)) {
     clone.statements = clone.statements.map((st: any) => ({
       text: st.text,

@@ -17,6 +17,7 @@ export interface SeedSettings {
   subjects?: string[];
   settingsUpdatedAt?: string;
   cloudSyncVersion?: string;
+  dataUpdatedAtMs?: number;
 }
 
 export const DEFAULT_SUBJECTS: string[] = [
@@ -66,6 +67,8 @@ export interface SeedUser {
   guruBk?: string;
   tahunAjaran?: string;
   category: string;
+  ruang?: string;
+  sesi?: string;
   extraTimePct: number;
   assignedPackages: string[];
 }
